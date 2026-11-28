@@ -462,15 +462,16 @@ transfer:
       direction: INCOMING
       type: TRANSFER
       # The payee flow has no channelRequest (that's the payer side's); every field mapped from it was
-      # NULL on every incoming transfer. The amount is in "amount" ({"amount":16,"currency":"USD"}), and
-      # the parties are in the switch's quote request (PHEE-519).
+      # NULL on every incoming transfer. Everything comes from the switch's quote request now
+      # (PHEE-519). The amount is a string there; the "amount" variable is a JSON number, which
+      # passes through a double.
       transformers:
         - field: amount
-          variableName: amount
-          jsonPath: $.amount
+          variableName: quoteSwitchRequest
+          jsonPath: $.amount.amount
         - field: currency
-          variableName: amount
-          jsonPath: $.currency
+          variableName: quoteSwitchRequest
+          jsonPath: $.amount.currency
         - field: payeePartyIdType
           variableName: quoteSwitchRequest
           jsonPath: $.payee.partyIdInfo.partyIdType
@@ -709,15 +710,16 @@ transfer:
       direction: INCOMING
       type: TRANSFER
       # The payee flow has no channelRequest (that's the payer side's); every field mapped from it was
-      # NULL on every incoming transfer. The amount is in "amount" ({"amount":16,"currency":"USD"}), and
-      # the parties are in the switch's quote request (PHEE-519).
+      # NULL on every incoming transfer. Everything comes from the switch's quote request now
+      # (PHEE-519). The amount is a string there; the "amount" variable is a JSON number, which
+      # passes through a double.
       transformers:
         - field: amount
-          variableName: amount
-          jsonPath: $.amount
+          variableName: quoteSwitchRequest
+          jsonPath: $.amount.amount
         - field: currency
-          variableName: amount
-          jsonPath: $.currency
+          variableName: quoteSwitchRequest
+          jsonPath: $.amount.currency
         - field: payeePartyIdType
           variableName: quoteSwitchRequest
           jsonPath: $.payee.partyIdInfo.partyIdType

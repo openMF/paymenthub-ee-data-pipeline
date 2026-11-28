@@ -75,7 +75,6 @@ class RecordParserPayeeTransferTest {
 
     @Test
     void anIncomingTransferGetsItsAmountCurrencyAndParties() throws Exception {
-        variable("amount", "{\"amount\":16,\"currency\":\"USD\"}");
         // the connector stores the quote request as a JSON string
         String quote = "{\"payer\":{\"partyIdInfo\":{\"partyIdType\":\"MSISDN\",\"partyIdentifier\":\"0413356886\",\"fspId\":\"greenbank\"}},"
                 + "\"payee\":{\"partyIdInfo\":{\"partyIdType\":\"MSISDN\",\"partyIdentifier\":\"0495822412\",\"fspId\":\"bluebank\"}},"
@@ -92,11 +91,18 @@ class RecordParserPayeeTransferTest {
         assertEquals("bluebank", transfer.getPayeeDfspId());
     }
 
+    /**
+     * The amount reaches the entity exactly, from the quote request's string. (The transfers.AMOUNT column still rounds
+     * decimals: that's PHEE-530.)
+     */
     @Test
-    void aDecimalAmountIsKept() throws Exception {
-        variable("amount", "{\"amount\":10.5,\"currency\":\"USD\"}");
+    void aLargeDecimalAmountReachesTheEntityExactly() throws Exception {
+        String quote = "{\"payer\":{\"partyIdInfo\":{\"partyIdType\":\"MSISDN\",\"partyIdentifier\":\"1\",\"fspId\":\"greenbank\"}},"
+                + "\"payee\":{\"partyIdInfo\":{\"partyIdType\":\"MSISDN\",\"partyIdentifier\":\"2\",\"fspId\":\"bluebank\"}},"
+                + "\"amount\":{\"amount\":\"12345678901234.5678\",\"currency\":\"USD\"}}";
+        variable("quoteSwitchRequest", "\"" + quote.replace("\\", "\\\\").replace("\"", "\\\"") + "\"");
 
-        assertEquals(0, transfer.getAmount().compareTo(new BigDecimal("10.5")), "amount " + transfer.getAmount());
+        assertEquals(0, transfer.getAmount().compareTo(new BigDecimal("12345678901234.5678")), "amount " + transfer.getAmount());
     }
 
     @Test
