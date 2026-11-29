@@ -132,12 +132,32 @@ public class InflightBatchManager {
      * transfers appear at the process's completion instead.
      */
     public void checkWorkerIdAndUpdateTransferData(Batch batch, Long workflowInstanceKey, Long timestamp, boolean processEnd) {
+        recoverFromBatchRow(batch, workflowInstanceKey);
         InflightBatch inflight = inflightBatches.getIfPresent(workflowInstanceKey); // also keeps the entry alive
         if (!processEnd && inflight != null && inflight.transfersListed()) {
             return; // listed already; the process's completion updates them
         }
         if (updateTransferTableForBatch(batch, workflowInstanceKey, processEnd ? timestamp : null)) {
             inflightBatches.asMap().computeIfPresent(workflowInstanceKey, (key, entry) -> entry.listed());
+        }
+    }
+
+    /**
+     * The file name and batch ID are kept in memory, from the workflow's variable records. After an importer restart
+     * those records have been consumed, so a batch still running had neither, and never got its final transfer pass
+     * (PHEE-522). The batch row has both (requestFile is mapped from the filename variable); it's used when
+     * the row is this workflow's own. A sub-batch workflow can be handed its parent's row, whose file isn't its own.
+     */
+    void recoverFromBatchRow(Batch batch, Long workflowInstanceKey) {
+        if (batch == null || !workflowInstanceKey.equals(batch.getWorkflowInstanceKey())) {
+            return;
+        }
+        if (getBatchFileName(workflowInstanceKey) == null && batch.getRequestFile() != null && !batch.getRequestFile().isBlank()) {
+            logger.info("Batch workflow {}: file name {} taken from the batch row", workflowInstanceKey, batch.getRequestFile());
+            storeBatchFileName(workflowInstanceKey, batch.getRequestFile());
+        }
+        if (getBatchId(workflowInstanceKey) == null && batch.getBatchId() != null) {
+            storeBatchId(workflowInstanceKey, batch.getBatchId());
         }
     }
 

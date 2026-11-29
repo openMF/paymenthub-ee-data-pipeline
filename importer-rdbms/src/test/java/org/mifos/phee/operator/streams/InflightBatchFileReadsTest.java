@@ -211,4 +211,30 @@ class InflightBatchFileReadsTest {
         assertEquals("B-5", ticking.getBatchId(5L));
         assertNotNull(ticking.getBatchFileName(5L));
     }
+
+    // ── PHEE-522: after a restart, the file name comes from the batch row ──
+
+    @Test
+    void afterARestartTheFileNameComesFromTheWorkflowsOwnBatchRow() {
+        Batch batch = new Batch(11L); // the cache is empty, as after a restart
+        batch.setRequestFile("abc_batch.csv");
+        batch.setBatchId("B-11");
+
+        manager.checkWorkerIdAndUpdateTransferData(batch, 11L, 5000L, true);
+
+        assertEquals(1, files.downloads);
+        assertEquals("abc_batch.csv", manager.getBatchFileName(11L));
+        assertEquals("B-11", manager.getBatchId(11L));
+    }
+
+    @Test
+    void aSubBatchWorkflowDoesNotTakeItsParentsFile() {
+        Batch parent = new Batch(12L);
+        parent.setRequestFile("parent.csv");
+
+        manager.checkWorkerIdAndUpdateTransferData(parent, 13L, 5000L, true); // workflow 13 was handed workflow 12's row
+
+        assertEquals(0, files.downloads);
+        assertNull(manager.getBatchFileName(13L));
+    }
 }
