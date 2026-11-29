@@ -199,7 +199,7 @@ public class RecordParser {
 
     /** A workflow variable's stored value, unquoted, or null. */
     String storedValue(Long workflowInstanceKey, String name) {
-        return variableRepository.findByWorkflowInstanceKeyAndName(workflowInstanceKey, name).map(Variable::getValue)
+        return variableRepository.findFirstByWorkflowInstanceKeyAndNameOrderByTimestampDesc(workflowInstanceKey, name).map(Variable::getValue)
                 .filter(v -> !"null".equals(v)).orElse(null);
     }
 
