@@ -260,35 +260,45 @@ public class InflightBatchManager {
         return updateTransfer(existingTransfer, transfer);
     }
 
+    /**
+     * Copies what the batch file says onto the stored transfer. A field the file leaves empty doesn't clear one
+     * that's set: the parent batch's pass read the parent file, which has no payee DFSP, and wiped the one the
+     * closed-loop sub-batch's pass had set (PHEE-523). The client correlation ID keeps its first value.
+     */
     public Transfer updateTransfer(Transfer transfer1, Transfer transfer2) {
-        transfer1.setWorkflowInstanceKey(transfer2.getWorkflowInstanceKey());
-        transfer1.setTransactionId(transfer2.getTransactionId());
-        transfer1.setStartedAt(transfer2.getStartedAt());
-        transfer1.setCompletedAt(transfer2.getCompletedAt());
-        transfer1.setStatus(transfer2.getStatus());
-        transfer1.setStatusDetail(transfer2.getStatusDetail());
-        transfer1.setPayeeDfspId(transfer2.getPayeeDfspId());
-        transfer1.setPayeePartyId(transfer2.getPayeePartyId());
-        transfer1.setPayeePartyIdType(transfer2.getPayeePartyIdType());
-        transfer1.setPayeeFee(transfer2.getPayeeFee());
-        transfer1.setPayeeFeeCurrency(transfer2.getPayeeFeeCurrency());
-        transfer1.setPayeeQuoteCode(transfer2.getPayeeQuoteCode());
-        transfer1.setPayerDfspId(transfer2.getPayerDfspId());
-        transfer1.setPayerPartyId(transfer2.getPayerPartyId());
-        transfer1.setPayerPartyIdType(transfer2.getPayerPartyIdType());
-        transfer1.setPayerFee(transfer2.getPayerFee());
-        transfer1.setPayerFeeCurrency(transfer2.getPayerFeeCurrency());
-        transfer1.setPayerQuoteCode(transfer2.getPayerQuoteCode());
-        transfer1.setAmount(transfer2.getAmount());
-        transfer1.setCurrency(transfer2.getCurrency());
-        transfer1.setDirection(transfer2.getDirection());
-        transfer1.setErrorInformation(transfer2.getErrorInformation());
-        transfer1.setBatchId(transfer2.getBatchId());
-        // keep the ID it was first given: each pass makes a new random one, and clients filter by it
+        copy(transfer2.getWorkflowInstanceKey(), transfer1::setWorkflowInstanceKey);
+        copy(transfer2.getTransactionId(), transfer1::setTransactionId);
+        copy(transfer2.getStartedAt(), transfer1::setStartedAt);
+        copy(transfer2.getCompletedAt(), transfer1::setCompletedAt);
+        copy(transfer2.getStatus(), transfer1::setStatus);
+        copy(transfer2.getStatusDetail(), transfer1::setStatusDetail);
+        copy(transfer2.getPayeeDfspId(), transfer1::setPayeeDfspId);
+        copy(transfer2.getPayeePartyId(), transfer1::setPayeePartyId);
+        copy(transfer2.getPayeePartyIdType(), transfer1::setPayeePartyIdType);
+        copy(transfer2.getPayeeFee(), transfer1::setPayeeFee);
+        copy(transfer2.getPayeeFeeCurrency(), transfer1::setPayeeFeeCurrency);
+        copy(transfer2.getPayeeQuoteCode(), transfer1::setPayeeQuoteCode);
+        copy(transfer2.getPayerDfspId(), transfer1::setPayerDfspId);
+        copy(transfer2.getPayerPartyId(), transfer1::setPayerPartyId);
+        copy(transfer2.getPayerPartyIdType(), transfer1::setPayerPartyIdType);
+        copy(transfer2.getPayerFee(), transfer1::setPayerFee);
+        copy(transfer2.getPayerFeeCurrency(), transfer1::setPayerFeeCurrency);
+        copy(transfer2.getPayerQuoteCode(), transfer1::setPayerQuoteCode);
+        copy(transfer2.getAmount(), transfer1::setAmount);
+        copy(transfer2.getCurrency(), transfer1::setCurrency);
+        copy(transfer2.getDirection(), transfer1::setDirection);
+        copy(transfer2.getErrorInformation(), transfer1::setErrorInformation);
+        copy(transfer2.getBatchId(), transfer1::setBatchId);
         if (transfer1.getClientCorrelationId() == null) {
             transfer1.setClientCorrelationId(transfer2.getClientCorrelationId());
         }
         return transfer1;
+    }
+
+    private static <T> void copy(T value, java.util.function.Consumer<T> setter) {
+        if (value != null) {
+            setter.accept(value);
+        }
     }
 
     public void updateTransferTableWithFailedTransaction(Long workflowInstanceKey, String filename) {
