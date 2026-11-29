@@ -32,6 +32,7 @@ class RecordParserNullVariableTest {
     @BeforeEach
     void setUp() throws Exception {
         parser = new RecordParser();
+        parser.variableRepository = RecordParserVariableOrderTest.storedVariables(java.util.Map.of());
 
         TransferTransformerConfig.Transformer transformer = new TransferTransformerConfig.Transformer();
         transformer.setField("registeringInstitutionId");

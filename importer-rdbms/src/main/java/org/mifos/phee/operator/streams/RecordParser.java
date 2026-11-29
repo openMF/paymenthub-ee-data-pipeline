@@ -18,6 +18,7 @@ import org.mifos.phee.operator.entity.transfer.Transfer;
 import org.mifos.phee.operator.entity.transfer.TransferRepository;
 import org.mifos.phee.operator.entity.transfer.TransferStatus;
 import org.mifos.phee.operator.entity.variable.Variable;
+import org.mifos.phee.operator.entity.variable.VariableRepository;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.commons.text.StringEscapeUtils;
 import org.apache.logging.log4j.util.Strings;
@@ -67,6 +68,9 @@ public class RecordParser {
 
     @Autowired
     BatchRepository batchRepository;
+
+    @Autowired
+    VariableRepository variableRepository;
 
     @Autowired
     OutboundMessagesRepository outboundMessagesRepository;
@@ -211,6 +215,13 @@ public class RecordParser {
         String variableValue = recordDocument.read("$.value.value", String.class);
         String value = variableValue.startsWith("\"") && variableValue.endsWith("\"") ? StringEscapeUtils.unescapeJson(variableValue.substring(1, variableValue.length() - 1)) : variableValue;
 
+        if (isOlderThanStored(workflowInstanceKey, variableName, timestamp)) {
+            // a duplicate or out-of-order record (a broker restart re-exports from the last acknowledged position):
+            // storing it, or copying it onto the transfer, would overwrite a newer value (PHEE-525)
+            logger.debug("Skipping variable {} of instance {}: older than the stored value", variableName, workflowInstanceKey);
+            return List.of();
+        }
+
         List<Object> results = List.of(
                 new Variable()
                         .withWorkflowInstanceKey(workflowInstanceKey)
@@ -244,6 +255,15 @@ public class RecordParser {
         matchTransformerForFlowType(flowType, bpmn, sample, matchingTransformers, variableName, value, fieldValue(variableValue, value), workflowInstanceKey);
 
         return results;
+    }
+
+    /** Whether a newer record of this variable is already stored. Records at the same millisecond aren't older. */
+    boolean isOlderThanStored(Long workflowInstanceKey, String variableName, Long timestamp) {
+        if (timestamp == null) {
+            return false;
+        }
+        return variableRepository.findByWorkflowInstanceKeyAndName(workflowInstanceKey, variableName)
+                .map(stored -> stored.getTimestamp() != null && stored.getTimestamp() > timestamp).orElse(false);
     }
 
     @Transactional

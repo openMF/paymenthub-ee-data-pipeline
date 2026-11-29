@@ -8,4 +8,7 @@ public interface VariableRepository extends CrudRepository<Variable, Long> {
 
     List<Variable> findByWorkflowInstanceKey(Long workflowInstanceKey);
 
+    /** The stored value of one variable of a workflow (PHEE-525). */
+    java.util.Optional<Variable> findByWorkflowInstanceKeyAndName(Long workflowInstanceKey, String name);
+
 }
