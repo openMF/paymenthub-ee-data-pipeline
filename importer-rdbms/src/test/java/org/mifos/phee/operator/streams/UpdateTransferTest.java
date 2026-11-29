@@ -41,4 +41,18 @@ class UpdateTransferTest {
 
         assertEquals("redbank", manager.updateTransfer(stored, update).getPayeeDfspId());
     }
+
+    @Test
+    void aTransferThatIsNoLongerFailedLosesTheOldReason() {
+        Transfer stored = new Transfer();
+        stored.setStatus(TransferStatus.FAILED);
+        stored.setErrorInformation(InflightBatchManager.NOT_IN_FINAL_FILE);
+        Transfer update = new Transfer();
+        update.setStatus(TransferStatus.COMPLETED);
+
+        Transfer merged = manager.updateTransfer(stored, update);
+
+        assertEquals(TransferStatus.COMPLETED, merged.getStatus());
+        assertEquals(null, merged.getErrorInformation());
+    }
 }

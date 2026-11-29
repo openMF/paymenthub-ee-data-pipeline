@@ -262,8 +262,9 @@ public class InflightBatchManager {
 
     /**
      * Copies what the batch file says onto the stored transfer. A field the file leaves empty doesn't clear one
-     * that's set: the parent batch's pass read the parent file, which has no payee DFSP, and wiped the one the
-     * closed-loop sub-batch's pass had set (PHEE-523). The client correlation ID keeps its first value.
+     * that's set (PHEE-523: every field was copied, nulls included, so one pass could wipe what another had
+     * set). The error information is cleared when the transfer is no longer failed. The client correlation ID keeps
+     * its first value.
      */
     public Transfer updateTransfer(Transfer transfer1, Transfer transfer2) {
         copy(transfer2.getWorkflowInstanceKey(), transfer1::setWorkflowInstanceKey);
@@ -287,7 +288,12 @@ public class InflightBatchManager {
         copy(transfer2.getAmount(), transfer1::setAmount);
         copy(transfer2.getCurrency(), transfer1::setCurrency);
         copy(transfer2.getDirection(), transfer1::setDirection);
-        copy(transfer2.getErrorInformation(), transfer1::setErrorInformation);
+        // an error belongs to a failure: a transfer that isn't failed any more loses the old reason
+        if (transfer2.getStatus() != null && transfer2.getStatus() != TransferStatus.FAILED && transfer2.getErrorInformation() == null) {
+            transfer1.setErrorInformation(null);
+        } else {
+            copy(transfer2.getErrorInformation(), transfer1::setErrorInformation);
+        }
         copy(transfer2.getBatchId(), transfer1::setBatchId);
         if (transfer1.getClientCorrelationId() == null) {
             transfer1.setClientCorrelationId(transfer2.getClientCorrelationId());
