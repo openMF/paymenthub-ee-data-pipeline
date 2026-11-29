@@ -66,6 +66,7 @@ dependencies {
 
     // tests run against the broker's API too, with Kafka's MockProducer
     testImplementation('io.camunda:zeebe-protocol') { version { strictly brokerZeebeVersion } }
+    testImplementation('io.camunda:zeebe-exporter-api') { version { strictly brokerZeebeVersion } }
     testImplementation 'io.prometheus:simpleclient'
     testImplementation 'org.slf4j:slf4j-api'
     testImplementation 'org.junit.jupiter:junit-jupiter'

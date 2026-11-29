@@ -15,6 +15,7 @@ import io.camunda.zeebe.protocol.record.Record;
 import org.slf4j.Logger;
 
 import java.time.Duration;
+import java.util.function.BiFunction;
 
 public class KafkaExporter implements Exporter {
     private Logger logger;
@@ -25,6 +26,16 @@ public class KafkaExporter implements Exporter {
     private KafkaExporterClient client;
 
     private long lastExportedPosition = -1;
+    private final BiFunction<KafkaExporterConfiguration, Logger, KafkaExporterClient> clientFactory;
+
+    public KafkaExporter() {
+        this(KafkaExporterClient::new);
+    }
+
+    /** For tests: a client on a MockProducer. */
+    KafkaExporter(BiFunction<KafkaExporterConfiguration, Logger, KafkaExporterClient> clientFactory) {
+        this.clientFactory = clientFactory;
+    }
 
     @Override
     public void configure(final Context context) {
@@ -43,7 +54,7 @@ public class KafkaExporter implements Exporter {
     public void open(final Controller controller) {
         logger.info("Kafka exporter opening");
         this.controller = controller;
-        client = new KafkaExporterClient(configuration, logger);
+        client = clientFactory.apply(configuration, logger);
         scheduleDelayedFlush();
         logger.info("Kafka exporter opened");
     }

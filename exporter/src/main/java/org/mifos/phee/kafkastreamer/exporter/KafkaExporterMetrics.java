@@ -7,6 +7,7 @@
  */
 package org.mifos.phee.kafkastreamer.exporter;
 
+import io.prometheus.client.Counter;
 import io.prometheus.client.Histogram;
 
 public class KafkaExporterMetrics {
@@ -28,6 +29,14 @@ public class KafkaExporterMetrics {
                     .labelNames("partition")
                     .register();
 
+    private static final Counter DROPPED =
+            Counter.build()
+                    .namespace("phee_exporter")
+                    .name("dropped_total")
+                    .help("Records Kafka can never take (too large, unserialisable), dropped")
+                    .labelNames("partition")
+                    .register();
+
     private final String partitionIdLabel;
 
     public KafkaExporterMetrics(final int partitionId) {
@@ -36,6 +45,10 @@ public class KafkaExporterMetrics {
 
     public Histogram.Timer measureFlushDuration() {
         return FLUSH_DURATION.labels(partitionIdLabel).startTimer();
+    }
+
+    public void recordDropped() {
+        DROPPED.labels(partitionIdLabel).inc();
     }
 
     public void recordBulkSize(final int bulkSize) {

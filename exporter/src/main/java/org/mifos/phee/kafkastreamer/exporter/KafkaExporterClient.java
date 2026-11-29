@@ -9,12 +9,14 @@ package org.mifos.phee.kafkastreamer.exporter;
 
 import io.camunda.zeebe.protocol.record.Record;
 import io.prometheus.client.Histogram;
+import java.time.Duration;
 import java.util.ArrayDeque;
 import java.util.Arrays;
 import java.util.Deque;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Future;
 import org.apache.kafka.clients.admin.AdminClient;
@@ -24,27 +26,35 @@ import org.apache.kafka.clients.producer.Producer;
 import org.apache.kafka.clients.producer.ProducerConfig;
 import org.apache.kafka.clients.producer.ProducerRecord;
 import org.apache.kafka.clients.producer.RecordMetadata;
+import org.apache.kafka.common.errors.RecordBatchTooLargeException;
+import org.apache.kafka.common.errors.RecordTooLargeException;
+import org.apache.kafka.common.errors.SerializationException;
 import org.apache.kafka.common.serialization.StringSerializer;
 import org.slf4j.Logger;
 
 /**
- * Sends exported records to Kafka and says how far they're delivered.
+ * Sends exported records to Kafka and says how far they're delivered (PHEE-546).
  *
- * <p>Every record sent is kept until Kafka has acknowledged it. {@link #flush()} returns the position below which
- * every record is delivered: the broker may compact its log up to it, so a position must never be reported for a
- * record Kafka rejected. A rejected record is sent again at the next flush (at least once; the key is
- * partition-position). Before PHEE-546 flush always reported success, and rejected records were lost once
- * the broker compacted its log.
+ * <p>Before PHEE-546, flush always reported success, and the broker marked records exported that Kafka had rejected; once
+ * it compacted its log they were lost. Now:
+ *
+ * <ul>
+ *   <li>every record sent is held until Kafka acknowledges it, and {@link #flush()} returns the position below the
+ *       oldest one that isn't: the broker may compact up to it;
+ *   <li>flush only looks at what's done. It never waits for Kafka: it runs on the broker's exporter actor, which
+ *       every exporter of the partition shares (Elasticsearch's too);
+ *   <li>a record that failed for a reason that can pass (Kafka down, a timeout) is sent again together with every
+ *       record after it, in order. The importers then see the newest value last; they already handle duplicates,
+ *       which a broker restart also produces;
+ *   <li>a record Kafka can never take (too large, unserialisable) is logged, counted and dropped, so one record can't
+ *       stop exporting on the partition for good;
+ *   <li>the held records are capped by count and by size. Past either cap, {@link #index} refuses records and the
+ *       broker retries them.
+ * </ul>
  */
 public class KafkaExporterClient {
 
     public static final String kafkaTopic = "zeebe-export";
-
-    /**
-     * Records kept while Kafka hasn't acknowledged them. Past this, {@link #index} refuses records and the broker
-     * retries them later, rather than the exporter holding an unbounded backlog while Kafka is down.
-     */
-    static final int MAX_UNDELIVERED = 10_000;
 
     private final Logger logger;
     private final KafkaExporterConfiguration configuration;
@@ -54,7 +64,8 @@ public class KafkaExporterClient {
 
     private record Sent(String key, String json, long position, Future<RecordMetadata> result) {}
 
-    private final Deque<Sent> undelivered = new ArrayDeque<>();
+    private final Deque<Sent> held = new ArrayDeque<>();
+    private long heldChars;
     private int sentSinceFlush;
     /** The last record seen, indexed or skipped: once everything before it is delivered, it's exported. */
     private long lastSeenPosition = -1;
@@ -77,6 +88,10 @@ public class KafkaExporterClient {
         kafkaProperties.put(ProducerConfig.CLIENT_ID_CONFIG, clientId);
         kafkaProperties.put(ProducerConfig.KEY_SERIALIZER_CLASS_CONFIG, StringSerializer.class.getName());
         kafkaProperties.put(ProducerConfig.VALUE_SERIALIZER_CLASS_CONFIG, StringSerializer.class.getName());
+        // short, so a Kafka outage fails sends (which are then sent again) instead of blocking the broker's actor
+        kafkaProperties.put(ProducerConfig.MAX_BLOCK_MS_CONFIG, configuration.producer.maxBlockMs);
+        kafkaProperties.put(ProducerConfig.REQUEST_TIMEOUT_MS_CONFIG, configuration.producer.requestTimeoutMs);
+        kafkaProperties.put(ProducerConfig.DELIVERY_TIMEOUT_MS_CONFIG, configuration.producer.deliveryTimeoutMs);
         KafkaProducer<String, String> producer = new KafkaProducer<>(kafkaProperties);
         try {
             AdminClient adminClient = AdminClient.create(kafkaProperties);
@@ -95,34 +110,35 @@ public class KafkaExporterClient {
     }
 
     public void close() {
-        producer.close();
+        producer.close(Duration.ofMillis(configuration.producer.maxBlockMs));
     }
 
     /**
      * Sends the record if the configuration exports its type.
      *
-     * @throws IllegalStateException when {@link #MAX_UNDELIVERED} records are waiting for Kafka: the broker retries
-     *     this record later
+     * @throws IllegalStateException when the held records reach either cap: the broker retries this record later
      */
     public void index(final Record<?> record) {
         if (!metricsInitialised) {
             try {
                 metrics = new KafkaExporterMetrics(record.getPartitionId());
-            } catch (Exception e) {
+            } catch (Exception | LinkageError e) {
+                // e.g. the metric names already registered by another copy of the class: carry on without metrics
                 logger.warn("failed to initialize metrics, continuing without it", e);
             }
             metricsInitialised = true;
         }
         if (configuration.shouldIndexRecord(record)) {
-            if (undelivered.size() >= MAX_UNDELIVERED) {
-                throw new IllegalStateException(undelivered.size() + " records not yet delivered to Kafka; record "
+            if (held.size() >= configuration.bulk.maxHeldRecords || heldChars >= configuration.bulk.maxHeldChars) {
+                throw new IllegalStateException(held.size() + " records (" + heldChars + " chars) not yet delivered to Kafka; record "
                         + record.getPosition() + " will be retried");
             }
             // serialize once: toJson() is called for every exported record
             String json = record.toJson();
             logger.trace("sending record to kafka: {}", json);
             String key = idFor(record);
-            undelivered.add(new Sent(key, json, record.getPosition(), producer.send(new ProducerRecord<>(kafkaTopic, key, json))));
+            held.add(new Sent(key, json, record.getPosition(), send(key, json)));
+            heldChars += json.length();
             sentSinceFlush++;
         } else {
             logger.trace("skipping record: {}", record);
@@ -131,42 +147,40 @@ public class KafkaExporterClient {
     }
 
     /**
-     * Waits for Kafka to acknowledge what was sent, sends the rejected records again, and returns the position below
-     * which every record is delivered.
+     * Takes the records Kafka has acknowledged off the front, drops the ones it can never take, sends the rest again
+     * from the oldest failure on, and returns the position below which every record is delivered. It doesn't wait
+     * for Kafka.
      *
      * @return the position the broker may mark as exported, or -1 when no record has been seen yet
      */
     public long flush() {
         Histogram.Timer timer = metrics == null ? null : metrics.measureFlushDuration();
         try {
-            producer.flush();
             int delivered = 0;
-            int resent = 0;
-            Deque<Sent> stillWaiting = new ArrayDeque<>(undelivered.size());
-            boolean blocked = false;
-            for (Sent sent : undelivered) {
-                if (succeeded(sent)) {
-                    if (!blocked) {
-                        delivered++;
-                        continue; // everything before it is delivered too: it's done
+            while (!held.isEmpty()) {
+                Sent oldest = held.peekFirst();
+                if (!oldest.result().isDone()) {
+                    break; // in flight: wait for it
+                }
+                Throwable failure = failure(oldest);
+                if (failure == null) {
+                    remove();
+                    delivered++;
+                } else if (isPermanent(failure)) {
+                    remove();
+                    logger.error("Kafka can't take exported record {} (position {}): {}; dropped", oldest.key(), oldest.position(),
+                            failure.toString());
+                    if (metrics != null) {
+                        metrics.recordDropped();
                     }
-                    stillWaiting.add(sent); // delivered, but an earlier record wasn't: keep it to hold the position
                 } else {
-                    blocked = true;
-                    stillWaiting.add(resend(sent));
-                    resent++;
+                    resendFromOldest(failure);
+                    break;
                 }
             }
-            undelivered.clear();
-            undelivered.addAll(stillWaiting);
             sentSinceFlush = 0;
             if (metrics != null && delivered > 0) {
                 metrics.recordBulkSize(delivered);
-            }
-            if (resent > 0) {
-                logger.warn("Kafka rejected {} exported records; sent them again, {} records waiting", resent, undelivered.size());
-            } else if (delivered > 0) {
-                logger.debug("flushed {} exported records to Kafka", delivered);
             }
             return exportedPosition();
         } finally {
@@ -178,35 +192,58 @@ public class KafkaExporterClient {
 
     /** Below the oldest record Kafka hasn't acknowledged, or the last record seen when everything is delivered. */
     long exportedPosition() {
-        Sent oldest = undelivered.peekFirst();
+        Sent oldest = held.peekFirst();
         return oldest == null ? lastSeenPosition : oldest.position() - 1;
     }
 
-    int undeliveredCount() {
-        return undelivered.size();
+    int heldCount() {
+        return held.size();
     }
 
-    private boolean succeeded(Sent sent) {
-        if (!sent.result().isDone()) {
-            return false;
+    private void remove() {
+        heldChars -= held.removeFirst().json().length();
+    }
+
+    /** Sends every held record again, oldest first, so the newest value of anything still reaches Kafka last. */
+    private void resendFromOldest(Throwable failure) {
+        logger.warn("Kafka didn't take exported record {} ({}); sending it and the {} records after it again",
+                held.peekFirst().key(), failure.toString(), held.size() - 1);
+        Deque<Sent> resent = new ArrayDeque<>(held.size());
+        for (Sent sent : held) {
+            resent.add(new Sent(sent.key(), sent.json(), sent.position(), send(sent.key(), sent.json())));
         }
+        held.clear();
+        held.addAll(resent);
+    }
+
+    /** A send that throws (the producer closed, metadata unavailable past max.block.ms) is a failed send, not a crash. */
+    private Future<RecordMetadata> send(String key, String json) {
+        try {
+            return producer.send(new ProducerRecord<>(kafkaTopic, key, json));
+        } catch (RuntimeException e) {
+            return CompletableFuture.failedFuture(e);
+        }
+    }
+
+    private static Throwable failure(Sent sent) {
         try {
             sent.result().get();
-            return true;
+            return null;
         } catch (ExecutionException e) {
-            logger.debug("Kafka rejected record {}: {}", sent.key(), e.getCause() == null ? e : e.getCause().toString());
-            return false;
+            return e.getCause() == null ? e : e.getCause();
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
-            return false;
+            return e;
         }
     }
 
-    private Sent resend(Sent sent) {
-        if (sent.result().isDone()) {
-            return new Sent(sent.key(), sent.json(), sent.position(), producer.send(new ProducerRecord<>(kafkaTopic, sent.key(), sent.json())));
-        }
-        return sent; // still in flight: wait for it
+    /**
+     * What sending again can't fix. Anything else (Kafka down, timeouts, authorisation while it's being fixed) is
+     * sent again: dropping on a configuration mistake would lose every record.
+     */
+    static boolean isPermanent(Throwable failure) {
+        return failure instanceof RecordTooLargeException || failure instanceof RecordBatchTooLargeException
+                || failure instanceof SerializationException;
     }
 
     public boolean shouldFlush() {
