@@ -152,7 +152,8 @@ public class RecordParser {
                 }
                 if (isFailedEnd(bpmnElementType, intent, elementId)) {
                     logger.warn("Batch {} ended at failure event {}", batch.getBatchId(), elementId);
-                    batch.setNote(FAILED_BATCH_NOTE + ": " + elementId);
+                    batch.setNote(failedNote(elementId, storedValue(workflowInstanceKey, "errorCode"),
+                            storedValue(workflowInstanceKey, "errorDescription")));
                 }
             }
             constantTransformers.forEach(it -> applyTransformer(batch, null, null, it));
@@ -175,6 +176,32 @@ public class RecordParser {
 
     /** Batch note for a batch whose flow failed; same text the incident path writes. */
     static final String FAILED_BATCH_NOTE = "Failed Batch Request";
+
+    /** The batches table's NOTE column is varchar(255). */
+    static final int NOTE_LENGTH = 255;
+
+    /**
+     * "Failed Batch Request: <end event>", then why, when the flow says: bulk-processor sets errorCode (e.g.
+     * BATCH_ACCOUNT_LOOKUP_FAILED) and errorDescription. The bff recognises a failed batch by the prefix, so the
+     * reason can follow it (PHEE-512: a failed batch carried no reason).
+     */
+    static String failedNote(String elementId, String errorCode, String errorDescription) {
+        StringBuilder note = new StringBuilder(FAILED_BATCH_NOTE).append(": ").append(elementId);
+        if (errorCode != null && !errorCode.isBlank()) {
+            note.append(" (").append(errorCode);
+            if (errorDescription != null && !errorDescription.isBlank()) {
+                note.append(": ").append(errorDescription);
+            }
+            note.append(')');
+        }
+        return note.length() <= NOTE_LENGTH ? note.toString() : note.substring(0, NOTE_LENGTH - 1) + "…";
+    }
+
+    /** A workflow variable's stored value, unquoted, or null. */
+    String storedValue(Long workflowInstanceKey, String name) {
+        return variableRepository.findByWorkflowInstanceKeyAndName(workflowInstanceKey, name).map(Variable::getValue)
+                .filter(v -> !"null".equals(v)).orElse(null);
+    }
 
     /** True for a completing end event whose id contains "Failed", the convention transfers already use. */
     static boolean isFailedEnd(String bpmnElementType, String intent, String elementId) {
