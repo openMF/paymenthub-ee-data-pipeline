@@ -24,17 +24,19 @@ public class KafkaExporter implements Exporter {
 
     private KafkaExporterClient client;
 
-    private long lastPosition = -1;
+    private long lastExportedPosition = -1;
 
     @Override
     public void configure(final Context context) {
+        logger = context.getLogger();
         try {
-            logger = context.getLogger();
             configuration = context.getConfiguration().instantiate(KafkaExporterConfiguration.class);
-            logger.info("Kafka exporter configured with {}", configuration);
         } catch (Exception e) {
+            // the broker must see this: carrying on left open() with no configuration (PHEE-546)
             logger.error("Failed to configure KafkaExporter", e);
+            throw new IllegalStateException("Failed to configure KafkaExporter", e);
         }
+        logger.info("Kafka exporter configured with {}", configuration);
     }
 
     @Override
@@ -66,8 +68,14 @@ public class KafkaExporter implements Exporter {
     @Override
     public void export(Record<?> record) {
         logger.trace("Exporting record {}", record);
-        client.index(record);
-        lastPosition = record.getPosition();
+        try {
+            client.index(record);
+        } catch (IllegalStateException backlogFull) {
+            // too many records waiting for Kafka: flush once, then try again; if it's still full, the broker
+            // retries this record later
+            flush();
+            client.index(record);
+        }
 
         if (client.shouldFlush()) {
             flush();
@@ -89,10 +97,11 @@ public class KafkaExporter implements Exporter {
     }
 
     private void flush() {
-        if (client.flush()) {
-            controller.updateLastExportedRecordPosition(lastPosition);
-        } else {
-            logger.warn("Failed to flush bulk completely");
+        // marks as exported only what Kafka has acknowledged: the broker may compact its log up to it (PHEE-546)
+        long position = client.flush();
+        if (position > lastExportedPosition) {
+            controller.updateLastExportedRecordPosition(position);
+            lastExportedPosition = position;
         }
     }
 }

@@ -63,6 +63,18 @@ dependencies {
     compileOnly('io.camunda:zeebe-protocol') { version { strictly brokerZeebeVersion } }
     compileOnly 'io.prometheus:simpleclient'
     compileOnly 'org.slf4j:slf4j-api'
+
+    // tests run against the broker's API too, with Kafka's MockProducer
+    testImplementation('io.camunda:zeebe-protocol') { version { strictly brokerZeebeVersion } }
+    testImplementation 'io.prometheus:simpleclient'
+    testImplementation 'org.slf4j:slf4j-api'
+    testImplementation 'org.junit.jupiter:junit-jupiter'
+    testImplementation 'org.mockito:mockito-core'
+    testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
+}
+
+test {
+    useJUnitPlatform()
 }
 
 // The broker loads one jar file from disk (ZEEBE_BROKER_EXPORTERS_KAFKA_JARPATH),
