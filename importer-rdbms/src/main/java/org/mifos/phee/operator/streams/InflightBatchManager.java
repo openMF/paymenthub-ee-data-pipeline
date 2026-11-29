@@ -264,7 +264,10 @@ public class InflightBatchManager {
         transfer1.setDirection(transfer2.getDirection());
         transfer1.setErrorInformation(transfer2.getErrorInformation());
         transfer1.setBatchId(transfer2.getBatchId());
-        transfer1.setClientCorrelationId(transfer2.getClientCorrelationId());
+        // keep the ID it was first given: each pass makes a new random one, and clients filter by it
+        if (transfer1.getClientCorrelationId() == null) {
+            transfer1.setClientCorrelationId(transfer2.getClientCorrelationId());
+        }
         return transfer1;
     }
 
@@ -275,7 +278,12 @@ public class InflightBatchManager {
             }
             filename = strip(filename);
             String localFilePath = fileTransferService.downloadFile(filename, applicationProperties.bucketName());
-            List<Transaction> transactionList = csvFileService.getTransactionList(localFilePath);
+            List<Transaction> transactionList = localFilePath == null ? null : csvFileService.getTransactionList(localFilePath);
+            if (transactionList == null) {
+                // it threw an NPE here, so the duplicates were never marked FAILED (PHEE-520 review)
+                logger.error("Could not read the failed-transaction file {} of batch workflow {}", filename, workflowInstanceKey);
+                return;
+            }
             for (Transaction transaction : transactionList) {
                 Transfer transfer = BatchFormatToTransferMapper.mapToTransferEntity(transaction);
                 transfer.setStatus(TransferStatus.FAILED);
