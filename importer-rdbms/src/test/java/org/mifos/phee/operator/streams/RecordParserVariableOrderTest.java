@@ -26,7 +26,7 @@ class RecordParserVariableOrderTest {
     static VariableRepository storedVariables(Map<String, Long> stored) {
         return (VariableRepository) Proxy.newProxyInstance(VariableRepository.class.getClassLoader(), new Class<?>[] {VariableRepository.class},
                 (proxy, method, args) -> switch (method.getName()) {
-                    case "findByWorkflowInstanceKeyAndName" -> Optional.ofNullable(stored.get((String) args[1]))
+                    case "findFirstByWorkflowInstanceKeyAndNameOrderByTimestampDesc" -> Optional.ofNullable(stored.get((String) args[1]))
                             .map(ts -> new Variable().withWorkflowInstanceKey((Long) args[0]).withName((String) args[1]).withTimestamp(ts));
                     case "hashCode" -> System.identityHashCode(proxy);
                     case "equals" -> proxy == args[0];

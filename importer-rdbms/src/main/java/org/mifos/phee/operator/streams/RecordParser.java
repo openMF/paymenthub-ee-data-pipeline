@@ -217,8 +217,10 @@ public class RecordParser {
 
         if (isOlderThanStored(workflowInstanceKey, variableName, timestamp)) {
             // a duplicate or out-of-order record (a broker restart re-exports from the last acknowledged position):
-            // storing it, or copying it onto the transfer, would overwrite a newer value (PHEE-525)
-            logger.debug("Skipping variable {} of instance {}: older than the stored value", variableName, workflowInstanceKey);
+            // storing it, or copying it onto the transfer, would overwrite a newer value (PHEE-525). The order
+            // is the broker's clock, so a clock that went back would also land here: WARN, so it can be seen.
+            logger.warn("Skipping variable {} of instance {}: its record ({}) is older than the stored value", variableName,
+                    workflowInstanceKey, timestamp);
             return List.of();
         }
 
@@ -262,7 +264,7 @@ public class RecordParser {
         if (timestamp == null) {
             return false;
         }
-        return variableRepository.findByWorkflowInstanceKeyAndName(workflowInstanceKey, variableName)
+        return variableRepository.findFirstByWorkflowInstanceKeyAndNameOrderByTimestampDesc(workflowInstanceKey, variableName)
                 .map(stored -> stored.getTimestamp() != null && stored.getTimestamp() > timestamp).orElse(false);
     }
 
