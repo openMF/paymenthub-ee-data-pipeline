@@ -62,6 +62,14 @@ public class InflightBatchManager {
 
     private final Cache<Long, String> workflowKeyBatchIdAssociations;
 
+    /**
+     * Batch workflows whose transfers have been listed from the batch file. The file is read when its name is first
+     * known, so the transfers appear while the batch runs, and again when the process completes, for their final
+     * state. It used to be downloaded and every transfer re-saved on every element completion: about 40 times per
+     * batch on Gazelle (PHEE-520).
+     */
+    private final Cache<Long, Boolean> workflowKeysWithTransfersListed;
+
     private final Logger logger = LoggerFactory.getLogger(this.getClass());
 
     @Autowired
@@ -72,9 +80,10 @@ public class InflightBatchManager {
     InflightBatchManager(InflightBatchProperties properties, Ticker ticker, Executor executor) {
         this.workflowKeyBatchFileNameAssociations = newCache(properties, ticker, executor);
         this.workflowKeyBatchIdAssociations = newCache(properties, ticker, executor);
+        this.workflowKeysWithTransfersListed = newCache(properties, ticker, executor);
     }
 
-    private static Cache<Long, String> newCache(InflightBatchProperties properties, Ticker ticker, Executor executor) {
+    private static <V> Cache<Long, V> newCache(InflightBatchProperties properties, Ticker ticker, Executor executor) {
         return Caffeine.newBuilder().expireAfterAccess(properties.expireAfterAccess()).maximumSize(properties.maximumSize())
                 .ticker(ticker).executor(executor).build();
     }
@@ -111,16 +120,25 @@ public class InflightBatchManager {
     }
 
 
-    public void checkWorkerIdAndUpdateTransferData(Batch batch, Long workflowInstanceKey, Long timestamp) {
-        updateTransferTableForBatch(batch, workflowInstanceKey, timestamp);
-
+    /**
+     * Lists the batch's transfers from its file: once, when the file name is first known, and again when the process
+     * completes ({@code processEnd}), when the transfers get their final state and completion time.
+     */
+    public void checkWorkerIdAndUpdateTransferData(Batch batch, Long workflowInstanceKey, Long timestamp, boolean processEnd) {
+        if (!processEnd && workflowKeysWithTransfersListed.getIfPresent(workflowInstanceKey) != null) {
+            return; // listed already; the process's completion updates them
+        }
+        if (updateTransferTableForBatch(batch, workflowInstanceKey, processEnd ? timestamp : null)) {
+            workflowKeysWithTransfersListed.put(workflowInstanceKey, Boolean.TRUE);
+        }
     }
 
-    private void  updateTransferTableForBatch(Batch batch, Long workflowInstanceKey, Long completeTimestamp) {
+    /** @return whether the batch file was read; false when its name isn't known yet or it couldn't be downloaded */
+    private boolean updateTransferTableForBatch(Batch batch, Long workflowInstanceKey, Long completeTimestamp) {
         String filename = getBatchFileName(workflowInstanceKey);
         logger.debug("Filename {}", filename);
         if (filename == null) {
-            return;
+            return false;
         }
         String regex = ".*_sub-batch-([\\w-]+)\\.csv"; //payee DFSP Id for sub batch are extracted from the sub batch file name when party lookup is enabled and it is successful
         Pattern pattern = Pattern.compile(regex);
@@ -132,13 +150,17 @@ public class InflightBatchManager {
         if (localFilePath == null) {
             logger.error("Null localFilePath, Error updating transfer table for batch with instance key {} and batch filename {}",
                     workflowInstanceKey, filename);
-            return;
+            return false;
         }
         List<Transaction> transactionList = csvFileService.getTransactionList(filename);
+        if (transactionList == null) {
+            return false; // unreadable (logged by the CSV service): tried again at the next element
+        }
         for (Transaction transaction : transactionList) {
             Transfer transfer = BatchFormatToTransferMapper.mapToTransferEntity(transaction);
             transfer.setWorkflowInstanceKey(workflowInstanceKey);
-            transfer.setCompletedAt(new Date(completeTimestamp));
+            // completed only when the process is: an element's completion isn't the transfer's
+            transfer.setCompletedAt(completeTimestamp == null ? null : new Date(completeTimestamp));
             transfer.setTransactionId(transaction.getRequestId());
             transfer.setClientCorrelationId(UUID.randomUUID().toString());
             if (matcher.matches()) {
@@ -166,7 +188,7 @@ public class InflightBatchManager {
             }
             logger.debug("Saved transfer with batchId: {}", transfer.getBatchId());
         }
-
+        return true;
     }
 
     public Transfer updatedExistingRecord(Transfer transfer, String batchId) {

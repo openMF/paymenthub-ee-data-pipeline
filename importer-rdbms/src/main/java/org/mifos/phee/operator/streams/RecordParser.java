@@ -141,7 +141,8 @@ public class RecordParser {
                 batch.setStartedAt(new Date(timestamp));
                 logger.debug("found {} constant transformers for flow start {}", constantTransformers.size(), bpmn);
             } else if ("ELEMENT_COMPLETED".equals(intent)) {
-                inflightBatchManager.checkWorkerIdAndUpdateTransferData(batch, workflowInstanceKey, timestamp);
+                inflightBatchManager.checkWorkerIdAndUpdateTransferData(batch, workflowInstanceKey, timestamp,
+                        isProcessEnd(bpmnElementType, intent));
                 if (isProcessEnd(bpmnElementType, intent)) {
                     batch.setCompletedAt(new Date(timestamp));
                 }
