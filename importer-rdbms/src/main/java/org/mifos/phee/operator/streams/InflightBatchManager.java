@@ -55,20 +55,24 @@ public class InflightBatchManager {
     @Autowired
     private ApplicationProperties applicationProperties;
 
+    /**
+     * What the importer keeps about a batch workflow while it runs: its file name, batch ID, and whether its
+     * transfers have been listed from the file. One entry per workflow, so every record of the workflow that reads it
+     * keeps all three alive (PHEE-520 review: separate entries expired separately).
+     */
+    record InflightBatch(String fileName, String batchId, boolean transfersListed) {
+        InflightBatch withFileName(String f) { return new InflightBatch(f, batchId, transfersListed); }
+        InflightBatch withBatchId(String b) { return new InflightBatch(fileName, b, transfersListed); }
+        InflightBatch listed() { return new InflightBatch(fileName, batchId, true); }
+    }
+
     // Bounded, so the importer doesn't keep an entry for every batch it has seen since it started.
     // Entries aren't removed when a workflow completes: other records of the same workflow can still
     // be processed after the completion record.
-    private final Cache<Long, String> workflowKeyBatchFileNameAssociations;
+    private final Cache<Long, InflightBatch> inflightBatches;
 
-    private final Cache<Long, String> workflowKeyBatchIdAssociations;
-
-    /**
-     * Batch workflows whose transfers have been listed from the batch file. The file is read when its name is first
-     * known, so the transfers appear while the batch runs, and again when the process completes, for their final
-     * state. It used to be downloaded and every transfer re-saved on every element completion: about 40 times per
-     * batch on Gazelle (PHEE-520).
-     */
-    private final Cache<Long, Boolean> workflowKeysWithTransfersListed;
+    /** Why a transfer still open at the batch's end is closed as failed. */
+    static final String NOT_IN_FINAL_FILE = "Not in the batch file when the batch completed (removed by account lookup or de-duplication)";
 
     private final Logger logger = LoggerFactory.getLogger(this.getClass());
 
@@ -78,9 +82,7 @@ public class InflightBatchManager {
     }
 
     InflightBatchManager(InflightBatchProperties properties, Ticker ticker, Executor executor) {
-        this.workflowKeyBatchFileNameAssociations = newCache(properties, ticker, executor);
-        this.workflowKeyBatchIdAssociations = newCache(properties, ticker, executor);
-        this.workflowKeysWithTransfersListed = newCache(properties, ticker, executor);
+        this.inflightBatches = newCache(properties, ticker, executor);
     }
 
     private static <V> Cache<Long, V> newCache(InflightBatchProperties properties, Ticker ticker, Executor executor) {
@@ -122,14 +124,20 @@ public class InflightBatchManager {
 
     /**
      * Lists the batch's transfers from its file: once, when the file name is first known, and again when the process
-     * completes ({@code processEnd}), when the transfers get their final state and completion time.
+     * completes ({@code processEnd}), when the transfers get their final state and completion time. It used to be
+     * downloaded and every transfer re-saved on every element completion: about 40 times per batch on Gazelle
+     * (PHEE-520).
+     *
+     * <p>The "listed" mark is set before the record's transaction commits; if that transaction rolls back, the
+     * transfers appear at the process's completion instead.
      */
     public void checkWorkerIdAndUpdateTransferData(Batch batch, Long workflowInstanceKey, Long timestamp, boolean processEnd) {
-        if (!processEnd && workflowKeysWithTransfersListed.getIfPresent(workflowInstanceKey) != null) {
+        InflightBatch inflight = inflightBatches.getIfPresent(workflowInstanceKey); // also keeps the entry alive
+        if (!processEnd && inflight != null && inflight.transfersListed()) {
             return; // listed already; the process's completion updates them
         }
         if (updateTransferTableForBatch(batch, workflowInstanceKey, processEnd ? timestamp : null)) {
-            workflowKeysWithTransfersListed.put(workflowInstanceKey, Boolean.TRUE);
+            inflightBatches.asMap().computeIfPresent(workflowInstanceKey, (key, entry) -> entry.listed());
         }
     }
 
@@ -156,7 +164,9 @@ public class InflightBatchManager {
         if (transactionList == null) {
             return false; // unreadable (logged by the CSV service): tried again at the next element
         }
+        java.util.Set<String> inFile = new java.util.HashSet<>();
         for (Transaction transaction : transactionList) {
+            inFile.add(transaction.getRequestId());
             Transfer transfer = BatchFormatToTransferMapper.mapToTransferEntity(transaction);
             transfer.setWorkflowInstanceKey(workflowInstanceKey);
             // completed only when the process is: an element's completion isn't the transfer's
@@ -188,7 +198,28 @@ public class InflightBatchManager {
             }
             logger.debug("Saved transfer with batchId: {}", transfer.getBatchId());
         }
+        if (completeTimestamp != null) {
+            closeTransfersNotInFile(workflowInstanceKey, inFile, new Date(completeTimestamp));
+        }
         return true;
+    }
+
+    /**
+     * bulk-processor rewrites the batch file as the batch runs (account lookup drops payees it can't find). A transfer
+     * listed earlier and gone from the file at the end would stay open for good, which the bff counts as ongoing; it's
+     * closed as failed (PHEE-520 review).
+     */
+    private void closeTransfersNotInFile(Long workflowInstanceKey, java.util.Set<String> inFile, Date completedAt) {
+        for (Transfer open : transferRepository.findAllByWorkflowInstanceKeyAndCompletedAtIsNull(workflowInstanceKey)) {
+            if (!inFile.contains(open.getTransactionId())) {
+                open.setStatus(TransferStatus.FAILED);
+                open.setCompletedAt(completedAt);
+                open.setErrorInformation(NOT_IN_FINAL_FILE);
+                transferRepository.save(open);
+                logger.info("Transfer {} of batch workflow {} closed as failed: not in the final batch file", open.getTransactionId(),
+                        workflowInstanceKey);
+            }
+        }
     }
 
     public Transfer updatedExistingRecord(Transfer transfer, String batchId) {
@@ -269,18 +300,20 @@ public class InflightBatchManager {
         }
 
     public String getBatchFileName(Long workflowKey) {
-        return workflowKeyBatchFileNameAssociations.getIfPresent(workflowKey);
+        InflightBatch inflight = inflightBatches.getIfPresent(workflowKey);
+        return inflight == null ? null : inflight.fileName();
     }
 
     public void storeBatchId(Long workflowKey, String batchId) {
-        workflowKeyBatchIdAssociations.put(workflowKey, batchId);
+        inflightBatches.asMap().merge(workflowKey, new InflightBatch(null, batchId, false), (old, added) -> old.withBatchId(batchId));
     }
 
     public String getBatchId(Long workflowKey) {
-        return workflowKeyBatchIdAssociations.getIfPresent(workflowKey);
+        InflightBatch inflight = inflightBatches.getIfPresent(workflowKey);
+        return inflight == null ? null : inflight.batchId();
     }
 
     public void storeBatchFileName(Long workflowKey, String filename) {
-        workflowKeyBatchFileNameAssociations.put(workflowKey, filename);
+        inflightBatches.asMap().merge(workflowKey, new InflightBatch(filename, null, false), (old, added) -> old.withFileName(filename));
     }
 }
