@@ -193,7 +193,7 @@ public class InflightBatchManager {
             transfer.setCompletedAt(completeTimestamp == null ? null : new Date(completeTimestamp));
             transfer.setTransactionId(transaction.getRequestId());
             transfer.setClientCorrelationId(UUID.randomUUID().toString());
-            if (matcher.matches()) {
+            if (matcher.matches() && isDfspSuffix(matcher.group(1))) {
                 String payeeDfspId = matcher.group(1);
                 transfer.setPayeeDfspId(payeeDfspId);
             }
@@ -240,6 +240,15 @@ public class InflightBatchManager {
                         workflowInstanceKey);
             }
         }
+    }
+
+    /**
+     * Whether a sub-batch file's suffix names the payee DFSP. Party lookup splits a batch by payee DFSP
+     * ({@code ..._sub-batch-bluebank.csv}); splitting by size numbers the sub-batches ({@code ..._sub-batch-1.csv}), and
+     * that number was taken as the payee DFSP (PHEE-526).
+     */
+    static boolean isDfspSuffix(String suffix) {
+        return suffix != null && !suffix.isBlank() && !suffix.chars().allMatch(Character::isDigit);
     }
 
     public Transfer updatedExistingRecord(Transfer transfer, String batchId) {
