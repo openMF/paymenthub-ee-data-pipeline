@@ -243,14 +243,23 @@ public class InflightBatchManager {
         return suffix != null && !suffix.isBlank() && !suffix.chars().allMatch(Character::isDigit);
     }
 
+    private static final ObjectMapper JSON = new ObjectMapper();
+
     /**
      * Records the payees bulk-processor's batch account lookup left out (its {@code rejectedPayees} variable, a JSON
-     * list) as FAILED transfers of the batch, so the batch's figures count them (PHEE-542): each is keyed on
-     * its request ID, so a replayed record updates the same row.
+     * list) as FAILED transfers of the batch, so the batch's figures count them (PHEE-542). Each is keyed on
+     * its request ID within the batch, so a replayed record updates the same row; the record's own timestamp dates it,
+     * so a replay doesn't move the times. Nothing is written while the batch ID isn't known: a lookup without one would
+     * match unrelated rows that have no batch.
      */
-    public void recordRejectedPayees(Long workflowInstanceKey, String json) {
+    public void recordRejectedPayees(Long workflowInstanceKey, String json, Long timestamp) {
         String batchId = getBatchId(workflowInstanceKey);
-        List<Transfer> transfers = rejectedPayeeTransfers(json, batchId, workflowInstanceKey, new Date());
+        if (batchId == null || batchId.isBlank()) {
+            logger.warn("Batch workflow {}: rejectedPayees arrived before its batchId; not recorded", workflowInstanceKey);
+            return;
+        }
+        Date when = timestamp == null ? new Date() : new Date(timestamp);
+        List<Transfer> transfers = rejectedPayeeTransfers(json, batchId, workflowInstanceKey, when, ThreadLocalContextUtil.getTenantName());
         for (Transfer transfer : transfers) {
             transferRepository.save(updatedExistingRecord(transfer, batchId));
         }
@@ -260,11 +269,11 @@ public class InflightBatchManager {
     }
 
     /** The FAILED transfers for a {@code rejectedPayees} value; none for a value that isn't a list of them. */
-    static List<Transfer> rejectedPayeeTransfers(String json, String batchId, Long workflowInstanceKey, Date when) {
+    static List<Transfer> rejectedPayeeTransfers(String json, String batchId, Long workflowInstanceKey, Date when, String payerDfspId) {
         List<Transfer> transfers = new ArrayList<>();
         JsonNode list;
         try {
-            list = new ObjectMapper().readTree(json);
+            list = JSON.readTree(json);
         } catch (Exception e) {
             LoggerFactory.getLogger(InflightBatchManager.class).warn("rejectedPayees of batch workflow {} isn't JSON: {}",
                     workflowInstanceKey, e.getMessage());
@@ -284,6 +293,7 @@ public class InflightBatchManager {
             transfer.setWorkflowInstanceKey(workflowInstanceKey);
             transfer.setBatchId(batchId);
             transfer.setStatus(TransferStatus.FAILED);
+            transfer.setPayerDfspId(payerDfspId);
             transfer.setPayeePartyId(payee.path("payeeFunctionalID").asText(null));
             transfer.setErrorInformation((payee.path("status").asText("") + " " + payee.path("reasonCode").asText("") + ": "
                     + payee.path("failureReason").asText("")).trim());

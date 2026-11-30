@@ -267,7 +267,7 @@ public class RecordParser {
 
         if (variableName.equals("rejectedPayees")) {
             // the payees the batch account lookup left out, counted in the batch's figures as failed (PHEE-542)
-            inflightBatchManager.recordRejectedPayees(workflowInstanceKey, value);
+            inflightBatchManager.recordRejectedPayees(workflowInstanceKey, value, timestamp);
         }
 
         if (variableName.equals("failedTransactionFile")) {
