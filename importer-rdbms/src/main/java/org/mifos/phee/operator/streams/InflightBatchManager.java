@@ -1,5 +1,11 @@
 package org.mifos.phee.operator.streams;
 
+import java.util.ArrayList;
+
+import com.fasterxml.jackson.databind.ObjectMapper;
+
+import com.fasterxml.jackson.databind.JsonNode;
+
 import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.Caffeine;
 import com.github.benmanes.caffeine.cache.Ticker;
@@ -235,6 +241,66 @@ public class InflightBatchManager {
      */
     static boolean isDfspSuffix(String suffix) {
         return suffix != null && !suffix.isBlank() && !suffix.chars().allMatch(Character::isDigit);
+    }
+
+    /**
+     * Records the payees bulk-processor's batch account lookup left out (its {@code rejectedPayees} variable, a JSON
+     * list) as FAILED transfers of the batch, so the batch's figures count them (PHEE-542): each is keyed on
+     * its request ID, so a replayed record updates the same row.
+     */
+    public void recordRejectedPayees(Long workflowInstanceKey, String json) {
+        String batchId = getBatchId(workflowInstanceKey);
+        List<Transfer> transfers = rejectedPayeeTransfers(json, batchId, workflowInstanceKey, new Date());
+        for (Transfer transfer : transfers) {
+            transferRepository.save(updatedExistingRecord(transfer, batchId));
+        }
+        if (!transfers.isEmpty()) {
+            logger.info("Batch workflow {}: {} payees the account lookup left out recorded as failed", workflowInstanceKey, transfers.size());
+        }
+    }
+
+    /** The FAILED transfers for a {@code rejectedPayees} value; none for a value that isn't a list of them. */
+    static List<Transfer> rejectedPayeeTransfers(String json, String batchId, Long workflowInstanceKey, Date when) {
+        List<Transfer> transfers = new ArrayList<>();
+        JsonNode list;
+        try {
+            list = new ObjectMapper().readTree(json);
+        } catch (Exception e) {
+            LoggerFactory.getLogger(InflightBatchManager.class).warn("rejectedPayees of batch workflow {} isn't JSON: {}",
+                    workflowInstanceKey, e.getMessage());
+            return transfers;
+        }
+        if (list == null || !list.isArray()) {
+            return transfers;
+        }
+        for (JsonNode payee : list) {
+            String requestId = payee.path("instructionID").asText(null);
+            if (requestId == null || requestId.isBlank()) {
+                continue;
+            }
+            Transfer transfer = new Transfer();
+            transfer.setTransactionId(requestId);
+            transfer.setClientCorrelationId(requestId);
+            transfer.setWorkflowInstanceKey(workflowInstanceKey);
+            transfer.setBatchId(batchId);
+            transfer.setStatus(TransferStatus.FAILED);
+            transfer.setPayeePartyId(payee.path("payeeFunctionalID").asText(null));
+            transfer.setErrorInformation((payee.path("status").asText("") + " " + payee.path("reasonCode").asText("") + ": "
+                    + payee.path("failureReason").asText("")).trim());
+            String amount = payee.path("amount").asText(null);
+            if (amount != null && !amount.isBlank()) {
+                try {
+                    transfer.setAmount(new BigDecimal(amount.trim()));
+                } catch (NumberFormatException e) {
+                    LoggerFactory.getLogger(InflightBatchManager.class).warn("Rejected payee {} has an unreadable amount", requestId);
+                }
+            }
+            transfer.setCurrency(payee.path("currency").asText(null));
+            transfer.setStartedAt(when);
+            transfer.setCompletedAt(when);
+            transfers.add(transfer);
+        }
+        return transfers;
     }
 
     public Transfer updatedExistingRecord(Transfer transfer, String batchId) {

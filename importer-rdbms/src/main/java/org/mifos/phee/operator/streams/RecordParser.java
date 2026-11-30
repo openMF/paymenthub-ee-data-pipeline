@@ -265,6 +265,11 @@ public class RecordParser {
             parseSubBatchDetails(variableValue);
         }
 
+        if (variableName.equals("rejectedPayees")) {
+            // the payees the batch account lookup left out, counted in the batch's figures as failed (PHEE-542)
+            inflightBatchManager.recordRejectedPayees(workflowInstanceKey, value);
+        }
+
         if (variableName.equals("failedTransactionFile")) {
             // insert the transaction into transfer table
             logger.debug("Name {} and value: {}", variableName, value);
