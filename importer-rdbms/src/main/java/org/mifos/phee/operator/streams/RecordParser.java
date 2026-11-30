@@ -242,7 +242,8 @@ public class RecordParser {
         String variableValue = recordDocument.read("$.value.value", String.class);
         String value = variableValue.startsWith("\"") && variableValue.endsWith("\"") ? StringEscapeUtils.unescapeJson(variableValue.substring(1, variableValue.length() - 1)) : variableValue;
 
-        if (isOlderThanStored(workflowInstanceKey, variableName, timestamp)) {
+        Long position = recordPosition(recordDocument);
+        if (isOlderThanStored(workflowInstanceKey, variableName, timestamp, position)) {
             // a duplicate or out-of-order record (a broker restart re-exports from the last acknowledged position):
             // storing it, or copying it onto the transfer, would overwrite a newer value (PHEE-525). The order
             // is the broker's clock, so a clock that went back would also land here: WARN, so it can be seen.
@@ -257,6 +258,7 @@ public class RecordParser {
                         .withName(variableName)
                         .withWorkflowKey(workflowKey)
                         .withTimestamp(timestamp)
+                        .withPosition(position)
                         .withValue(value));
 
         if(variableName.equals("subBatchDetails")) {
@@ -288,11 +290,32 @@ public class RecordParser {
 
     /** Whether a newer record of this variable is already stored. Records at the same millisecond aren't older. */
     boolean isOlderThanStored(Long workflowInstanceKey, String variableName, Long timestamp) {
-        if (timestamp == null) {
-            return false;
-        }
+        return isOlderThanStored(workflowInstanceKey, variableName, timestamp, null);
+    }
+
+    /**
+     * Whether a newer record of this variable is already stored. By record position when both have one: a workflow's
+     * records keep their partition's order, which the broker's wall clock may not (PHEE-528). Otherwise by
+     * timestamp, as rows stored before the position column have none. The same position or millisecond isn't older.
+     */
+    boolean isOlderThanStored(Long workflowInstanceKey, String variableName, Long timestamp, Long position) {
         return variableRepository.findFirstByWorkflowInstanceKeyAndNameOrderByTimestampDesc(workflowInstanceKey, variableName)
-                .map(stored -> stored.getTimestamp() != null && stored.getTimestamp() > timestamp).orElse(false);
+                .map(stored -> {
+                    if (position != null && stored.getPosition() != null) {
+                        return stored.getPosition() > position;
+                    }
+                    return timestamp != null && stored.getTimestamp() != null && stored.getTimestamp() > timestamp;
+                }).orElse(false);
+    }
+
+    /** The record's position, or null when the record has none (it always has, from the exporter). */
+    static Long recordPosition(DocumentContext record) {
+        try {
+            Number position = record.read("$.position");
+            return position == null ? null : position.longValue();
+        } catch (com.jayway.jsonpath.PathNotFoundException e) {
+            return null;
+        }
     }
 
     @Transactional
