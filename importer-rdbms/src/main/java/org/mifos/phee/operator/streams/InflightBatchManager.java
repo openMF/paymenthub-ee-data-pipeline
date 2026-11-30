@@ -33,6 +33,9 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 
 import java.math.BigDecimal;
+import java.util.Locale;
+import java.util.Set;
+import java.util.TreeSet;
 import java.util.Date;
 import java.util.List;
 import java.util.Optional;
@@ -241,21 +244,35 @@ public class InflightBatchManager {
         }
     }
 
-    /** The rows' one currency; null when no row has one, or when they disagree (logged). */
+    /**
+     * The rows' one currency, as an upper-case ISO 4217 code; null when no row has one, when they disagree, or when a
+     * value isn't three letters (logged). The column is varchar(3): a longer value would fail the whole record group's
+     * transaction, and the batch would never show completed.
+     */
     static String currencyOf(List<Transaction> transactions) {
-        java.util.Set<String> currencies = new java.util.TreeSet<>();
+        Set<String> currencies = new TreeSet<>();
         for (Transaction transaction : transactions) {
             if (transaction.getCurrency() != null && !transaction.getCurrency().isBlank()) {
-                currencies.add(transaction.getCurrency().trim());
+                currencies.add(transaction.getCurrency().trim().toUpperCase(Locale.ROOT));
             }
         }
         if (currencies.size() > 1) {
-            LoggerFactory.getLogger(InflightBatchManager.class).warn("Batch file mixes currencies {}; the batch's currency is left unset",
-                    currencies);
+            LOG.warn("Batch file mixes currencies {}; the batch's currency is left unset", currencies);
             return null;
         }
-        return currencies.isEmpty() ? null : currencies.iterator().next();
+        if (currencies.isEmpty()) {
+            return null;
+        }
+        String currency = currencies.iterator().next();
+        if (!ISO_CURRENCY.matcher(currency).matches()) {
+            LOG.warn("Batch file's currency {} isn't an ISO 4217 code; the batch's currency is left unset", currency);
+            return null;
+        }
+        return currency;
     }
+
+    private static final Logger LOG = LoggerFactory.getLogger(InflightBatchManager.class);
+    private static final Pattern ISO_CURRENCY = Pattern.compile("[A-Z]{3}");
 
     /**
      * bulk-processor rewrites the batch file as the batch runs (account lookup drops payees it can't find). A transfer

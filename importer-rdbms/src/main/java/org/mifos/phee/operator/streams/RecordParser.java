@@ -38,6 +38,9 @@ import java.io.IOException;
 import java.io.StringReader;
 import java.math.BigDecimal;
 import java.util.Arrays;
+import java.util.Objects;
+import java.util.HashMap;
+import java.util.Map;
 import java.util.Date;
 import java.util.List;
 import java.util.Optional;
@@ -538,18 +541,18 @@ public class RecordParser {
     public void parseSubBatchDetails(String jsonString) throws JsonProcessingException {
         List<Batch> batches = Arrays.asList(objectMapper.readValue(jsonString, Batch[].class));
         logger.debug("Inside parseSubBatchDetails batch size - {}", batches.size());
+        // a sub-batch has its parent's currency (PHEE-529); if the parent has none yet, it passes it on when it
+        // gets one. Looked up once per batch ID, and with findAll: duplicate parent rows have happened (see above)
+        Map<String, String> parentCurrency = new HashMap<>();
         for (Batch bt : batches) {
-            Optional<Batch> existingBatchOpt = batchRepository.findBySubBatchId(bt.getSubBatchId());
-            if (bt.getCurrency() == null && bt.getBatchId() != null) {
-                // a sub-batch has its parent's currency (PHEE-529); if the parent has none yet, it passes it on
-                // when it gets one
-                batchRepository.findByBatchIdAndSubBatchIdIsNull(bt.getBatchId()).map(Batch::getCurrency).ifPresent(bt::setCurrency);
+            if (batchRepository.findBySubBatchId(bt.getSubBatchId()).isPresent()) {
+                continue; // an existing row isn't saved again
             }
-
-            existingBatchOpt.orElseGet(() -> {
-                batchRepository.save(bt);
-                return bt; // Return bt as it's saved now.
-            });
+            if (bt.getCurrency() == null && bt.getBatchId() != null) {
+                bt.setCurrency(parentCurrency.computeIfAbsent(bt.getBatchId(), id -> batchRepository.findAllByBatchIdAndSubBatchIdIsNull(id)
+                        .stream().map(Batch::getCurrency).filter(Objects::nonNull).findFirst().orElse(null)));
+            }
+            batchRepository.save(bt);
         }
     }
 }

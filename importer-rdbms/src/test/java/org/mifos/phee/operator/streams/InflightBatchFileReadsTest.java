@@ -79,6 +79,44 @@ class InflightBatchFileReadsTest {
                 });
     }
 
+    @Test
+    void aCurrencyAlreadySetIsKept_andASubBatchsOwnIsntOverwritten() throws Exception {
+        RowsCsv csv = new RowsCsv();
+        csv.rows = List.of(closedLoop("r1"));
+        set("csvFileService", csv);
+        Batch subBatch = new Batch(70L);
+        subBatch.setBatchId("B-7");
+        subBatch.setSubBatchId("S1");
+        subBatch.setCurrency("KES");
+        set("batchRepository", batches(List.of(subBatch)));
+        Batch batch = new Batch(7L);
+        batch.setCurrency("EUR");
+        manager.storeBatchFileName(7L, "batch.csv");
+        manager.storeBatchId(7L, "B-7");
+
+        manager.checkWorkerIdAndUpdateTransferData(batch, 7L, 1000L, false);
+
+        assertEquals("EUR", batch.getCurrency());
+        assertEquals("KES", subBatch.getCurrency());
+    }
+
+    @Test
+    void aBatchWithoutAnIdTouchesNoSubBatch() throws Exception {
+        RowsCsv csv = new RowsCsv();
+        csv.rows = List.of(closedLoop("r1"));
+        set("csvFileService", csv);
+        Batch subBatch = new Batch(70L);
+        subBatch.setSubBatchId("S1");
+        set("batchRepository", batches(List.of(subBatch)));
+        Batch batch = new Batch(7L);
+        manager.storeBatchFileName(7L, "batch.csv");
+
+        manager.checkWorkerIdAndUpdateTransferData(batch, 7L, 1000L, false);
+
+        assertEquals("USD", batch.getCurrency());
+        assertNull(subBatch.getCurrency());
+    }
+
     /** PHEE-529: the batch takes its file's currency, and passes it to a sub-batch that has none yet. */
     @Test
     void theBatchAndItsSubBatchesGetTheFilesCurrency() throws Exception {
