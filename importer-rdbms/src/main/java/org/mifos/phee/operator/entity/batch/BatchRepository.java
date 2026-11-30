@@ -13,4 +13,5 @@ public interface BatchRepository extends JpaRepository<Batch, Long>, JpaSpecific
     Optional<Batch> findBySubBatchId(String subBatchId);
     Optional<Batch> findByBatchIdAndSubBatchIdIsNull(String batchId);
     List<Batch> findAllByBatchIdAndSubBatchIdIsNull(String batchId);
+    List<Batch> findAllByBatchIdAndSubBatchIdIsNotNull(String batchId);
 }

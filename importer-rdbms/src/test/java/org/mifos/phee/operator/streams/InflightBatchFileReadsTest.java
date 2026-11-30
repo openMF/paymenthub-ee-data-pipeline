@@ -19,6 +19,7 @@ import org.junit.jupiter.api.Test;
 import org.mifos.phee.operator.config.properties.ApplicationProperties;
 import org.mifos.phee.operator.config.properties.InflightBatchProperties;
 import org.mifos.phee.operator.entity.batch.Batch;
+import org.mifos.phee.operator.entity.batch.BatchRepository;
 import org.mifos.phee.operator.entity.batch.Transaction;
 import org.mifos.phee.operator.file.CsvFileService;
 import org.mifos.phee.operator.entity.transfer.Transfer;
@@ -64,6 +65,38 @@ class InflightBatchFileReadsTest {
         set("csvFileService", new EmptyCsv());
         set("applicationProperties", new ApplicationProperties("paymenthub-ee"));
         set("transferRepository", repository(new LinkedHashMap<>()));
+        set("batchRepository", batches(List.of()));
+    }
+
+    /** The batch rows: only the sub-batch lookup and save are used here. */
+    private static BatchRepository batches(List<Batch> subBatches) {
+        return (BatchRepository) Proxy.newProxyInstance(BatchRepository.class.getClassLoader(), new Class<?>[] {BatchRepository.class},
+                (proxy, method, args) -> switch (method.getName()) {
+                    case "findAllByBatchIdAndSubBatchIdIsNotNull" -> subBatches;
+                    case "save" -> args[0];
+                    case "toString" -> "BatchRepository stub";
+                    default -> null;
+                });
+    }
+
+    /** PHEE-529: the batch takes its file's currency, and passes it to a sub-batch that has none yet. */
+    @Test
+    void theBatchAndItsSubBatchesGetTheFilesCurrency() throws Exception {
+        RowsCsv csv = new RowsCsv();
+        csv.rows = List.of(closedLoop("r1"), closedLoop("r2"));
+        set("csvFileService", csv);
+        Batch subBatch = new Batch(70L);
+        subBatch.setBatchId("B-7");
+        subBatch.setSubBatchId("S1");
+        set("batchRepository", batches(List.of(subBatch)));
+        Batch batch = new Batch(7L);
+        manager.storeBatchFileName(7L, "batch.csv");
+        manager.storeBatchId(7L, "B-7");
+
+        manager.checkWorkerIdAndUpdateTransferData(batch, 7L, 1000L, false);
+
+        assertEquals("USD", batch.getCurrency());
+        assertEquals("USD", subBatch.getCurrency());
     }
 
     private void set(String name, Object value) throws Exception {

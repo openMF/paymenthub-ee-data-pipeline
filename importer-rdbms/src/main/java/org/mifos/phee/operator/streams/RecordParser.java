@@ -540,6 +540,11 @@ public class RecordParser {
         logger.debug("Inside parseSubBatchDetails batch size - {}", batches.size());
         for (Batch bt : batches) {
             Optional<Batch> existingBatchOpt = batchRepository.findBySubBatchId(bt.getSubBatchId());
+            if (bt.getCurrency() == null && bt.getBatchId() != null) {
+                // a sub-batch has its parent's currency (PHEE-529); if the parent has none yet, it passes it on
+                // when it gets one
+                batchRepository.findByBatchIdAndSubBatchIdIsNull(bt.getBatchId()).map(Batch::getCurrency).ifPresent(bt::setCurrency);
+            }
 
             existingBatchOpt.orElseGet(() -> {
                 batchRepository.save(bt);

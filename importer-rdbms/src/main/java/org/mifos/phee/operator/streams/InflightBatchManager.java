@@ -176,6 +176,7 @@ public class InflightBatchManager {
         if (transactionList == null) {
             return false; // unreadable (logged by the CSV service): tried again at the next element
         }
+        setCurrency(batch, getBatchId(workflowInstanceKey), transactionList);
         java.util.Set<String> inFile = new java.util.HashSet<>();
         for (Transaction transaction : transactionList) {
             inFile.add(transaction.getRequestId());
@@ -214,6 +215,46 @@ public class InflightBatchManager {
             closeTransfersNotInFile(workflowInstanceKey, inFile, new Date(completeTimestamp));
         }
         return true;
+    }
+
+    /**
+     * Sets the batch's currency from its file's rows, once, and gives it to its sub-batches that have none yet
+     * (PHEE-529). bulk-processor rejects a file that mixes currencies; one that got through anyway leaves the
+     * currency unset rather than picking one.
+     */
+    private void setCurrency(Batch batch, String batchId, List<Transaction> transactions) {
+        if (batch == null || batch.getCurrency() != null) {
+            return;
+        }
+        String currency = currencyOf(transactions);
+        if (currency == null) {
+            return;
+        }
+        batch.setCurrency(currency);
+        if (batchId != null && batch.getSubBatchId() == null) {
+            for (Batch subBatch : batchRepository.findAllByBatchIdAndSubBatchIdIsNotNull(batchId)) {
+                if (subBatch.getCurrency() == null) {
+                    subBatch.setCurrency(currency);
+                    batchRepository.save(subBatch);
+                }
+            }
+        }
+    }
+
+    /** The rows' one currency; null when no row has one, or when they disagree (logged). */
+    static String currencyOf(List<Transaction> transactions) {
+        java.util.Set<String> currencies = new java.util.TreeSet<>();
+        for (Transaction transaction : transactions) {
+            if (transaction.getCurrency() != null && !transaction.getCurrency().isBlank()) {
+                currencies.add(transaction.getCurrency().trim());
+            }
+        }
+        if (currencies.size() > 1) {
+            LoggerFactory.getLogger(InflightBatchManager.class).warn("Batch file mixes currencies {}; the batch's currency is left unset",
+                    currencies);
+            return null;
+        }
+        return currencies.isEmpty() ? null : currencies.iterator().next();
     }
 
     /**
