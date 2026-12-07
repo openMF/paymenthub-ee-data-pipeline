@@ -60,7 +60,7 @@ class RecordParserBatchTimesTest {
             }
 
             @Override
-            public void checkWorkerIdAndUpdateTransferData(Batch b, Long workflowInstanceKey, Long timestamp) {
+            public void checkWorkerIdAndUpdateTransferData(Batch b, Long workflowInstanceKey, Long timestamp, boolean processEnd) {
                 // transfer bookkeeping is not what this test is about
             }
         };

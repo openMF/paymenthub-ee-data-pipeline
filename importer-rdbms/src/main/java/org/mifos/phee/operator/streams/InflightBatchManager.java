@@ -55,12 +55,24 @@ public class InflightBatchManager {
     @Autowired
     private ApplicationProperties applicationProperties;
 
+    /**
+     * What the importer keeps about a batch workflow while it runs: its file name, batch ID, and whether its
+     * transfers have been listed from the file. One entry per workflow, so every record of the workflow that reads it
+     * keeps all three alive (PHEE-520 review: separate entries expired separately).
+     */
+    record InflightBatch(String fileName, String batchId, boolean transfersListed) {
+        InflightBatch withFileName(String f) { return new InflightBatch(f, batchId, transfersListed); }
+        InflightBatch withBatchId(String b) { return new InflightBatch(fileName, b, transfersListed); }
+        InflightBatch listed() { return new InflightBatch(fileName, batchId, true); }
+    }
+
     // Bounded, so the importer doesn't keep an entry for every batch it has seen since it started.
     // Entries aren't removed when a workflow completes: other records of the same workflow can still
     // be processed after the completion record.
-    private final Cache<Long, String> workflowKeyBatchFileNameAssociations;
+    private final Cache<Long, InflightBatch> inflightBatches;
 
-    private final Cache<Long, String> workflowKeyBatchIdAssociations;
+    /** Why a transfer still open at the batch's end is closed as failed. */
+    static final String NOT_IN_FINAL_FILE = "Not in the batch file when the batch completed (removed by account lookup or de-duplication)";
 
     private final Logger logger = LoggerFactory.getLogger(this.getClass());
 
@@ -70,11 +82,10 @@ public class InflightBatchManager {
     }
 
     InflightBatchManager(InflightBatchProperties properties, Ticker ticker, Executor executor) {
-        this.workflowKeyBatchFileNameAssociations = newCache(properties, ticker, executor);
-        this.workflowKeyBatchIdAssociations = newCache(properties, ticker, executor);
+        this.inflightBatches = newCache(properties, ticker, executor);
     }
 
-    private static Cache<Long, String> newCache(InflightBatchProperties properties, Ticker ticker, Executor executor) {
+    private static <V> Cache<Long, V> newCache(InflightBatchProperties properties, Ticker ticker, Executor executor) {
         return Caffeine.newBuilder().expireAfterAccess(properties.expireAfterAccess()).maximumSize(properties.maximumSize())
                 .ticker(ticker).executor(executor).build();
     }
@@ -111,16 +122,51 @@ public class InflightBatchManager {
     }
 
 
-    public void checkWorkerIdAndUpdateTransferData(Batch batch, Long workflowInstanceKey, Long timestamp) {
-        updateTransferTableForBatch(batch, workflowInstanceKey, timestamp);
-
+    /**
+     * Lists the batch's transfers from its file: once, when the file name is first known, and again when the process
+     * completes ({@code processEnd}), when the transfers get their final state and completion time. It used to be
+     * downloaded and every transfer re-saved on every element completion: about 40 times per batch on Gazelle
+     * (PHEE-520).
+     *
+     * <p>The "listed" mark is set before the record's transaction commits; if that transaction rolls back, the
+     * transfers appear at the process's completion instead.
+     */
+    public void checkWorkerIdAndUpdateTransferData(Batch batch, Long workflowInstanceKey, Long timestamp, boolean processEnd) {
+        recoverFromBatchRow(batch, workflowInstanceKey);
+        InflightBatch inflight = inflightBatches.getIfPresent(workflowInstanceKey); // also keeps the entry alive
+        if (!processEnd && inflight != null && inflight.transfersListed()) {
+            return; // listed already; the process's completion updates them
+        }
+        if (updateTransferTableForBatch(batch, workflowInstanceKey, processEnd ? timestamp : null)) {
+            inflightBatches.asMap().computeIfPresent(workflowInstanceKey, (key, entry) -> entry.listed());
+        }
     }
 
-    private void  updateTransferTableForBatch(Batch batch, Long workflowInstanceKey, Long completeTimestamp) {
+    /**
+     * The file name and batch ID are kept in memory, from the workflow's variable records. After an importer restart
+     * those records have been consumed, so a batch still running had neither, and never got its final transfer pass
+     * (PHEE-522). The batch row has both (requestFile is mapped from the filename variable); it's used when
+     * the row is this workflow's own. A sub-batch workflow can be handed its parent's row, whose file isn't its own.
+     */
+    void recoverFromBatchRow(Batch batch, Long workflowInstanceKey) {
+        if (batch == null || !workflowInstanceKey.equals(batch.getWorkflowInstanceKey())) {
+            return;
+        }
+        if (getBatchFileName(workflowInstanceKey) == null && batch.getRequestFile() != null && !batch.getRequestFile().isBlank()) {
+            logger.info("Batch workflow {}: file name {} taken from the batch row", workflowInstanceKey, batch.getRequestFile());
+            storeBatchFileName(workflowInstanceKey, batch.getRequestFile());
+        }
+        if (getBatchId(workflowInstanceKey) == null && batch.getBatchId() != null) {
+            storeBatchId(workflowInstanceKey, batch.getBatchId());
+        }
+    }
+
+    /** @return whether the batch file was read; false when its name isn't known yet or it couldn't be downloaded */
+    private boolean updateTransferTableForBatch(Batch batch, Long workflowInstanceKey, Long completeTimestamp) {
         String filename = getBatchFileName(workflowInstanceKey);
         logger.debug("Filename {}", filename);
         if (filename == null) {
-            return;
+            return false;
         }
         String regex = ".*_sub-batch-([\\w-]+)\\.csv"; //payee DFSP Id for sub batch are extracted from the sub batch file name when party lookup is enabled and it is successful
         Pattern pattern = Pattern.compile(regex);
@@ -132,13 +178,19 @@ public class InflightBatchManager {
         if (localFilePath == null) {
             logger.error("Null localFilePath, Error updating transfer table for batch with instance key {} and batch filename {}",
                     workflowInstanceKey, filename);
-            return;
+            return false;
         }
         List<Transaction> transactionList = csvFileService.getTransactionList(filename);
+        if (transactionList == null) {
+            return false; // unreadable (logged by the CSV service): tried again at the next element
+        }
+        java.util.Set<String> inFile = new java.util.HashSet<>();
         for (Transaction transaction : transactionList) {
+            inFile.add(transaction.getRequestId());
             Transfer transfer = BatchFormatToTransferMapper.mapToTransferEntity(transaction);
             transfer.setWorkflowInstanceKey(workflowInstanceKey);
-            transfer.setCompletedAt(new Date(completeTimestamp));
+            // completed only when the process is: an element's completion isn't the transfer's
+            transfer.setCompletedAt(completeTimestamp == null ? null : new Date(completeTimestamp));
             transfer.setTransactionId(transaction.getRequestId());
             transfer.setClientCorrelationId(UUID.randomUUID().toString());
             if (matcher.matches()) {
@@ -166,7 +218,28 @@ public class InflightBatchManager {
             }
             logger.debug("Saved transfer with batchId: {}", transfer.getBatchId());
         }
+        if (completeTimestamp != null) {
+            closeTransfersNotInFile(workflowInstanceKey, inFile, new Date(completeTimestamp));
+        }
+        return true;
+    }
 
+    /**
+     * bulk-processor rewrites the batch file as the batch runs (account lookup drops payees it can't find). A transfer
+     * listed earlier and gone from the file at the end would stay open for good, which the bff counts as ongoing; it's
+     * closed as failed (PHEE-520 review).
+     */
+    private void closeTransfersNotInFile(Long workflowInstanceKey, java.util.Set<String> inFile, Date completedAt) {
+        for (Transfer open : transferRepository.findAllByWorkflowInstanceKeyAndCompletedAtIsNull(workflowInstanceKey)) {
+            if (!inFile.contains(open.getTransactionId())) {
+                open.setStatus(TransferStatus.FAILED);
+                open.setCompletedAt(completedAt);
+                open.setErrorInformation(NOT_IN_FINAL_FILE);
+                transferRepository.save(open);
+                logger.info("Transfer {} of batch workflow {} closed as failed: not in the final batch file", open.getTransactionId(),
+                        workflowInstanceKey);
+            }
+        }
     }
 
     public Transfer updatedExistingRecord(Transfer transfer, String batchId) {
@@ -187,32 +260,51 @@ public class InflightBatchManager {
         return updateTransfer(existingTransfer, transfer);
     }
 
+    /**
+     * Copies what the batch file says onto the stored transfer. A field the file leaves empty doesn't clear one
+     * that's set (PHEE-523: every field was copied, nulls included, so one pass could wipe what another had
+     * set). The error information is cleared when the transfer is no longer failed. The client correlation ID keeps
+     * its first value.
+     */
     public Transfer updateTransfer(Transfer transfer1, Transfer transfer2) {
-        transfer1.setWorkflowInstanceKey(transfer2.getWorkflowInstanceKey());
-        transfer1.setTransactionId(transfer2.getTransactionId());
-        transfer1.setStartedAt(transfer2.getStartedAt());
-        transfer1.setCompletedAt(transfer2.getCompletedAt());
-        transfer1.setStatus(transfer2.getStatus());
-        transfer1.setStatusDetail(transfer2.getStatusDetail());
-        transfer1.setPayeeDfspId(transfer2.getPayeeDfspId());
-        transfer1.setPayeePartyId(transfer2.getPayeePartyId());
-        transfer1.setPayeePartyIdType(transfer2.getPayeePartyIdType());
-        transfer1.setPayeeFee(transfer2.getPayeeFee());
-        transfer1.setPayeeFeeCurrency(transfer2.getPayeeFeeCurrency());
-        transfer1.setPayeeQuoteCode(transfer2.getPayeeQuoteCode());
-        transfer1.setPayerDfspId(transfer2.getPayerDfspId());
-        transfer1.setPayerPartyId(transfer2.getPayerPartyId());
-        transfer1.setPayerPartyIdType(transfer2.getPayerPartyIdType());
-        transfer1.setPayerFee(transfer2.getPayerFee());
-        transfer1.setPayerFeeCurrency(transfer2.getPayerFeeCurrency());
-        transfer1.setPayerQuoteCode(transfer2.getPayerQuoteCode());
-        transfer1.setAmount(transfer2.getAmount());
-        transfer1.setCurrency(transfer2.getCurrency());
-        transfer1.setDirection(transfer2.getDirection());
-        transfer1.setErrorInformation(transfer2.getErrorInformation());
-        transfer1.setBatchId(transfer2.getBatchId());
-        transfer1.setClientCorrelationId(transfer2.getClientCorrelationId());
+        copy(transfer2.getWorkflowInstanceKey(), transfer1::setWorkflowInstanceKey);
+        copy(transfer2.getTransactionId(), transfer1::setTransactionId);
+        copy(transfer2.getStartedAt(), transfer1::setStartedAt);
+        copy(transfer2.getCompletedAt(), transfer1::setCompletedAt);
+        copy(transfer2.getStatus(), transfer1::setStatus);
+        copy(transfer2.getStatusDetail(), transfer1::setStatusDetail);
+        copy(transfer2.getPayeeDfspId(), transfer1::setPayeeDfspId);
+        copy(transfer2.getPayeePartyId(), transfer1::setPayeePartyId);
+        copy(transfer2.getPayeePartyIdType(), transfer1::setPayeePartyIdType);
+        copy(transfer2.getPayeeFee(), transfer1::setPayeeFee);
+        copy(transfer2.getPayeeFeeCurrency(), transfer1::setPayeeFeeCurrency);
+        copy(transfer2.getPayeeQuoteCode(), transfer1::setPayeeQuoteCode);
+        copy(transfer2.getPayerDfspId(), transfer1::setPayerDfspId);
+        copy(transfer2.getPayerPartyId(), transfer1::setPayerPartyId);
+        copy(transfer2.getPayerPartyIdType(), transfer1::setPayerPartyIdType);
+        copy(transfer2.getPayerFee(), transfer1::setPayerFee);
+        copy(transfer2.getPayerFeeCurrency(), transfer1::setPayerFeeCurrency);
+        copy(transfer2.getPayerQuoteCode(), transfer1::setPayerQuoteCode);
+        copy(transfer2.getAmount(), transfer1::setAmount);
+        copy(transfer2.getCurrency(), transfer1::setCurrency);
+        copy(transfer2.getDirection(), transfer1::setDirection);
+        // an error belongs to a failure: a transfer that isn't failed any more loses the old reason
+        if (transfer2.getStatus() != null && transfer2.getStatus() != TransferStatus.FAILED && transfer2.getErrorInformation() == null) {
+            transfer1.setErrorInformation(null);
+        } else {
+            copy(transfer2.getErrorInformation(), transfer1::setErrorInformation);
+        }
+        copy(transfer2.getBatchId(), transfer1::setBatchId);
+        if (transfer1.getClientCorrelationId() == null) {
+            transfer1.setClientCorrelationId(transfer2.getClientCorrelationId());
+        }
         return transfer1;
+    }
+
+    private static <T> void copy(T value, java.util.function.Consumer<T> setter) {
+        if (value != null) {
+            setter.accept(value);
+        }
     }
 
     public void updateTransferTableWithFailedTransaction(Long workflowInstanceKey, String filename) {
@@ -222,7 +314,12 @@ public class InflightBatchManager {
             }
             filename = strip(filename);
             String localFilePath = fileTransferService.downloadFile(filename, applicationProperties.bucketName());
-            List<Transaction> transactionList = csvFileService.getTransactionList(localFilePath);
+            List<Transaction> transactionList = localFilePath == null ? null : csvFileService.getTransactionList(localFilePath);
+            if (transactionList == null) {
+                // it threw an NPE here, so the duplicates were never marked FAILED (PHEE-520 review)
+                logger.error("Could not read the failed-transaction file {} of batch workflow {}", filename, workflowInstanceKey);
+                return;
+            }
             for (Transaction transaction : transactionList) {
                 Transfer transfer = BatchFormatToTransferMapper.mapToTransferEntity(transaction);
                 transfer.setStatus(TransferStatus.FAILED);
@@ -247,18 +344,20 @@ public class InflightBatchManager {
         }
 
     public String getBatchFileName(Long workflowKey) {
-        return workflowKeyBatchFileNameAssociations.getIfPresent(workflowKey);
+        InflightBatch inflight = inflightBatches.getIfPresent(workflowKey);
+        return inflight == null ? null : inflight.fileName();
     }
 
     public void storeBatchId(Long workflowKey, String batchId) {
-        workflowKeyBatchIdAssociations.put(workflowKey, batchId);
+        inflightBatches.asMap().merge(workflowKey, new InflightBatch(null, batchId, false), (old, added) -> old.withBatchId(batchId));
     }
 
     public String getBatchId(Long workflowKey) {
-        return workflowKeyBatchIdAssociations.getIfPresent(workflowKey);
+        InflightBatch inflight = inflightBatches.getIfPresent(workflowKey);
+        return inflight == null ? null : inflight.batchId();
     }
 
     public void storeBatchFileName(Long workflowKey, String filename) {
-        workflowKeyBatchFileNameAssociations.put(workflowKey, filename);
+        inflightBatches.asMap().merge(workflowKey, new InflightBatch(filename, null, false), (old, added) -> old.withFileName(filename));
     }
 }

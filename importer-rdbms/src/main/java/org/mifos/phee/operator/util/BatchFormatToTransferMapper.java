@@ -12,10 +12,26 @@ public final class BatchFormatToTransferMapper {
 
     private BatchFormatToTransferMapper() {}
 
+    /**
+     * The row's amount as written: Long.parseLong threw on a decimal (10.50), which rolled back the record, so a
+     * closed-loop batch with one never showed its transfers or its completion (PHEE-521).
+     */
+    static BigDecimal amount(Transaction transaction) {
+        String amount = transaction.getAmount();
+        if (amount == null || amount.isBlank()) {
+            return null;
+        }
+        try {
+            return new BigDecimal(amount.trim());
+        } catch (NumberFormatException e) {
+            throw new IllegalArgumentException("Batch row " + transaction.getRequestId() + " has an amount that isn't a number: " + amount, e);
+        }
+    }
+
     public static Transfer mapToTransferEntity(Transaction transaction) {
         Transfer transfer = new Transfer();
 
-        transfer.setAmount(BigDecimal.valueOf(Long.parseLong(transaction.getAmount())));
+        transfer.setAmount(amount(transaction));
         // below condition check will make sure backward compatibility with old batch format
         if (transaction.getAccountNumber() != null && !transaction.getAccountNumber().equalsIgnoreCase("")) {
             transfer.setPayeePartyId(transaction.getAccountNumber());
