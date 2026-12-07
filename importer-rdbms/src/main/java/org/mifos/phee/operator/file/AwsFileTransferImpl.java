@@ -23,9 +23,10 @@ public class AwsFileTransferImpl implements FileTransferService {
 
     @Override
     public String downloadFile(String fileName, String bucketName) {
-        S3Object s3Object = s3Client.getObject(bucketName, fileName);
-        S3ObjectInputStream inputStream = s3Object.getObjectContent();
-        try {
+        // an S3 error (no such key, the store unreachable) is a failed download, tried again by the caller, not an
+        // exception that rolls back the record being processed (PHEE-520 review)
+        try (S3Object s3Object = s3Client.getObject(bucketName, fileName);
+                S3ObjectInputStream inputStream = s3Object.getObjectContent()) {
             byte[] content = IOUtils.toByteArray(inputStream);
             File file = new File(fileName);
             try (FileOutputStream fos = new FileOutputStream(file)) {
@@ -33,8 +34,8 @@ public class AwsFileTransferImpl implements FileTransferService {
             }
             logger.debug("File {} downloaded at path {}", fileName, file.getAbsolutePath());
             return file.getAbsolutePath();
-        } catch (IOException e) {
-            logger.debug(e.getMessage());
+        } catch (IOException | com.amazonaws.SdkClientException e) {
+            logger.error("Could not download {} from bucket {}: {}", fileName, bucketName, e.toString());
         }
         return null;
     }

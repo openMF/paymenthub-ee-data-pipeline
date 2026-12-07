@@ -24,9 +24,8 @@ public class CsvFileService {
 
     public List<Transaction> getTransactionList(String filename) {
         List<Transaction> transactionList;
-        try {
-            CsvSchema schema = CsvSchema.emptySchema().withHeader();
-            Reader reader = Files.newBufferedReader(Paths.get(filename), Charset.defaultCharset());
+        CsvSchema schema = CsvSchema.emptySchema().withHeader();
+        try (Reader reader = Files.newBufferedReader(Paths.get(filename), Charset.defaultCharset())) {
             MappingIterator<Transaction> readValues = csvMapper.readerWithSchemaFor(Transaction.class).with(schema).readValues(reader);
             transactionList = new ArrayList<>();
             while (readValues.hasNext()) {

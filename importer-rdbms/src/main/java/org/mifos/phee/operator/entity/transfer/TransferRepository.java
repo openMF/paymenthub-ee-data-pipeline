@@ -8,4 +8,7 @@ public interface TransferRepository extends JpaRepository<Transfer, Long>, JpaSp
 
     Optional<Transfer> findByWorkflowInstanceKey(Long workflowInstanceKey);
     Optional<Transfer> findByTransactionIdAndBatchId(String transactionId, String batchId);
+
+    /** A batch workflow's transfers that haven't completed (PHEE-520). */
+    java.util.List<Transfer> findAllByWorkflowInstanceKeyAndCompletedAtIsNull(Long workflowInstanceKey);
 }
