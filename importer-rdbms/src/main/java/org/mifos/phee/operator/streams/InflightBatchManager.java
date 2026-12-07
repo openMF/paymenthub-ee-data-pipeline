@@ -33,7 +33,9 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 
 import java.math.BigDecimal;
+import java.util.HashMap;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
 import java.util.TreeSet;
 import java.util.Date;
@@ -151,13 +153,13 @@ public class InflightBatchManager {
         if (!processEnd && inflight != null && inflight.transfersListed()) {
             return; // listed already; the process's completion updates them
         }
-        if (updateTransferTableForBatch(batch, workflowInstanceKey, processEnd ? timestamp : null)) {
+        if (updateTransferTableForBatch(batch, workflowInstanceKey, processEnd ? timestamp : null, storedOutcomes(workflowInstanceKey))) {
             inflightBatches.asMap().computeIfPresent(workflowInstanceKey, (key, entry) -> entry.listed());
         }
     }
 
     /** @return whether the batch file was read; false when its name isn't known yet or it couldn't be downloaded */
-    private boolean updateTransferTableForBatch(Batch batch, Long workflowInstanceKey, Long completeTimestamp) {
+    private boolean updateTransferTableForBatch(Batch batch, Long workflowInstanceKey, Long completeTimestamp, ClosedLoopOutcomes outcomes) {
         String filename = getBatchFileName(workflowInstanceKey);
         logger.debug("Filename {}", filename);
         if (filename == null) {
@@ -180,6 +182,9 @@ public class InflightBatchManager {
             return false; // unreadable (logged by the CSV service): tried again at the next element
         }
         setCurrency(batch, getBatchId(workflowInstanceKey), transactionList);
+        // a batch handed off to this bank by a programme's bank: channel pays its CLOSEDLOOP rows, and its transfer
+        // flows record them; listed here as well, each row was counted twice and the batch never finished (PHEE-486)
+        boolean handedOff = storedVariable(workflowInstanceKey, PROGRAM_BATCH_ID) != null;
         java.util.Set<String> inFile = new java.util.HashSet<>();
         for (Transaction transaction : transactionList) {
             inFile.add(transaction.getRequestId());
@@ -206,10 +211,17 @@ public class InflightBatchManager {
             transfer.setPayeeFee(BigDecimal.ZERO);
             transfer.setPayerFeeCurrency(transaction.getCurrency());
             transfer.setPayerFee(BigDecimal.ZERO);
-            if(transaction.getPaymentMode().equals(PaymentModeEnum.CLOSED_LOOP.getValue())) {
-
-                BatchFormatToTransferMapper.updateTransferUsingBatchDetails(transfer, batch);
+            if (isClosedLoop(transaction.getPaymentMode()) && !handedOff) {
+                // the paying bank's outcome of the row, when it has reported one; the status was made up from the
+                // batch's counters, and the mode check was case-sensitive, so no row was recorded (PHEE-486)
+                outcomes.applyTo(transfer, transaction.getRequestId());
+                if (batch != null && batch.getStartedAt() != null) {
+                    transfer.setStartedAt(batch.getStartedAt());
+                }
                 transfer = updatedExistingRecord(transfer, batchId);
+                if (transfer.getStatus() == null) {
+                    transfer.setStatus(TransferStatus.IN_PROGRESS); // listed, not yet paid
+                }
                 transferRepository.save(transfer);
             }
             logger.debug("Saved transfer with batchId: {}", transfer.getBatchId());
@@ -302,6 +314,125 @@ public class InflightBatchManager {
     }
 
     private static final ObjectMapper JSON = new ObjectMapper();
+
+    /** connector-bulk's variables with the paying bank's outcome of each handed-off row, by request ID (PHEE-486). */
+    static final String STATUS_MAP = "requestIdStatusMap";
+    static final String ERROR_MAP = "requestIdErrorMap";
+
+    /** bulk-processor's variable on a batch handed off to this bank: the programme batch it pays for (PHEE-486). */
+    static final String PROGRAM_BATCH_ID = "programBatchId";
+
+    /** Whether a row is CLOSEDLOOP: bulk-processor writes the mode as the intake file has it, in any case. */
+    static boolean isClosedLoop(String paymentMode) {
+        return PaymentModeEnum.CLOSED_LOOP.getValue().equalsIgnoreCase(paymentMode);
+    }
+
+    /**
+     * What the paying bank reported for each row of a handed-off CLOSEDLOOP batch: its status and a failed row's reason,
+     * by request ID, with the time the importer received them (PHEE-486).
+     */
+    record ClosedLoopOutcomes(Map<String, String> statuses, Map<String, String> errors, Long at) {
+        static final ClosedLoopOutcomes NONE = new ClosedLoopOutcomes(Map.of(), Map.of(), null);
+
+        /** The reported status, or null for a row with none, or one that isn't a status the transfer table has. */
+        TransferStatus statusOf(String requestId) {
+            String status = statuses.get(requestId);
+            if (status == null) {
+                return null;
+            }
+            return switch (status.trim().toUpperCase(Locale.ROOT)) {
+                case "COMPLETED" -> TransferStatus.COMPLETED;
+                case "FAILED" -> TransferStatus.FAILED;
+                case "IN_PROGRESS" -> TransferStatus.IN_PROGRESS;
+                default -> null;
+            };
+        }
+
+        /**
+         * Sets the row's outcome on the transfer. A row with none gets no status, no completion time and no error, so
+         * the stored transfer keeps what it has: another workflow listing the same file, or the end of the batch, doesn't
+         * reopen, close or make up the outcome of a row the paying bank hasn't reported.
+         */
+        void applyTo(Transfer transfer, String requestId) {
+            TransferStatus status = statusOf(requestId);
+            transfer.setStatus(status);
+            transfer.setErrorInformation(status == TransferStatus.FAILED ? errors.get(requestId) : null);
+            boolean ended = status == TransferStatus.COMPLETED || status == TransferStatus.FAILED;
+            transfer.setCompletedAt(ended && at != null ? new Date(at) : null);
+        }
+    }
+
+    /** The outcomes in the workflow's stored variables; none when it has none (it isn't a hand-off). */
+    private ClosedLoopOutcomes storedOutcomes(Long workflowInstanceKey) {
+        Optional<Variable> statuses = storedRow(workflowInstanceKey, STATUS_MAP);
+        if (statuses.isEmpty()) {
+            return ClosedLoopOutcomes.NONE;
+        }
+        return new ClosedLoopOutcomes(stringMap(statuses.get().getValue()),
+                storedRow(workflowInstanceKey, ERROR_MAP).map(v -> stringMap(v.getValue())).orElse(Map.of()), statuses.get().getTimestamp());
+    }
+
+    /**
+     * Records the paying bank's outcome of a handed-off CLOSEDLOOP batch's rows, when connector-bulk's
+     * {@code requestIdStatusMap} or {@code requestIdErrorMap} arrives: the rows are listed again from the batch file with
+     * them, so each transfer is written once more with its own outcome (PHEE-486). The record's value isn't stored yet,
+     * so it's taken from the record; the other map from what is stored.
+     */
+    public void recordClosedLoopOutcomes(Long workflowInstanceKey, String variableName, String value, Long timestamp) {
+        ClosedLoopOutcomes outcomes;
+        if (STATUS_MAP.equals(variableName)) {
+            Map<String, String> errors = storedRow(workflowInstanceKey, ERROR_MAP).map(v -> stringMap(v.getValue())).orElse(Map.of());
+            outcomes = new ClosedLoopOutcomes(stringMap(value), errors, timestamp);
+        } else {
+            ClosedLoopOutcomes stored = storedOutcomes(workflowInstanceKey);
+            outcomes = new ClosedLoopOutcomes(stored.statuses(), stringMap(value), stored.at());
+        }
+        if (outcomes.statuses().isEmpty()) {
+            return;
+        }
+        if (!updateTransferTableForBatch(null, workflowInstanceKey, null, outcomes)) {
+            logger.warn("Batch workflow {}: the paying bank's outcomes arrived, but the batch file couldn't be read; not recorded",
+                    workflowInstanceKey);
+        }
+    }
+
+    /** Why a CLOSEDLOOP row is closed as failed when its batch workflow fails before the paying bank reports it. */
+    static final String NO_OUTCOME = "No outcome from the paying bank";
+
+    /**
+     * Closes as FAILED the CLOSEDLOOP rows of a batch workflow that ended at a failure without the paying bank reporting
+     * them: no outcome will come, and they would stay ongoing (PHEE-486). The reason says so, with the workflow's
+     * failure. An outcome that still arrives later replaces it.
+     */
+    public void closeUnreportedClosedLoopRows(Long workflowInstanceKey, Long timestamp, String failure) {
+        Date when = timestamp == null ? new Date() : new Date(timestamp);
+        String reason = failure == null || failure.isBlank() ? NO_OUTCOME : NO_OUTCOME + " (" + failure + ")";
+        for (Transfer open : transferRepository.findAllByWorkflowInstanceKeyAndCompletedAtIsNull(workflowInstanceKey)) {
+            if (open.getStatus() == null || open.getStatus() == TransferStatus.IN_PROGRESS || open.getStatus() == TransferStatus.UNKNOWN) {
+                open.setStatus(TransferStatus.FAILED);
+                open.setCompletedAt(when);
+                open.setErrorInformation(reason);
+                transferRepository.save(open);
+                logger.info("Transfer {} of failed batch workflow {} closed as failed: no outcome from the paying bank",
+                        open.getTransactionId(), workflowInstanceKey);
+            }
+        }
+    }
+
+    /** A JSON object of strings; empty for anything else. */
+    static Map<String, String> stringMap(String json) {
+        Map<String, String> map = new HashMap<>();
+        try {
+            JsonNode node = json == null ? null : JSON.readTree(json);
+            if (node != null && node.isObject()) {
+                node.fields().forEachRemaining(e -> map.put(e.getKey(), e.getValue().isNull() ? null : e.getValue().asText()));
+            }
+        } catch (com.fasterxml.jackson.core.JsonProcessingException e) {
+            // the outcomes are lost and the rows stay ongoing: an error, so it is seen
+            LOG.error("The paying bank's outcomes aren't a JSON object, not recorded: {}", e.getMessage());
+        }
+        return map;
+    }
 
     /**
      * Records the payees bulk-processor's batch account lookup left out (its {@code rejectedPayees} variable, a JSON
@@ -508,11 +639,16 @@ public class InflightBatchManager {
     }
 
     private String storedVariable(Long workflowKey, String name) {
+        return storedRow(workflowKey, name).map(Variable::getValue).orElse(null);
+    }
+
+    /** The newest stored row of the workflow's variable, if it has a value. */
+    private Optional<Variable> storedRow(Long workflowKey, String name) {
         if (variableRepository == null || workflowKey == null) {
-            return null;
+            return Optional.empty();
         }
-        return variableRepository.findFirstByWorkflowInstanceKeyAndNameOrderByTimestampDesc(workflowKey, name).map(Variable::getValue)
-                .filter(v -> !v.isBlank() && !"null".equals(v)).orElse(null);
+        return variableRepository.findFirstByWorkflowInstanceKeyAndNameOrderByTimestampDesc(workflowKey, name)
+                .filter(v -> v.getValue() != null && !v.getValue().isBlank() && !"null".equals(v.getValue()));
     }
 
     public void storeBatchFileName(Long workflowKey, String filename) {
