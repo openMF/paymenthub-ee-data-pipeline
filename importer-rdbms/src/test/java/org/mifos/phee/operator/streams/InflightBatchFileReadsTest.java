@@ -474,4 +474,40 @@ class InflightBatchFileReadsTest {
 
         assertEquals(Map.of(), saved);
     }
+
+    @Test
+    void aRowShowsThePayingBanksPayment_notTheProgrammeBankPayingThePayeesBank() throws Exception {
+        Map<String, Transfer> saved = new LinkedHashMap<>();
+        RowsCsv csv = new RowsCsv();
+        Transaction row = closedLoop("r1");
+        row.setPayerIdentifier("0413509790"); // the programme's account at the programme bank
+        csv.rows = List.of(row);
+        set("csvFileService", csv);
+        set("transferRepository", repository(saved));
+        set("variableRepository", variables(Map.of("7/requestIdPartiesMap",
+                "{\"r1\":{\"payerDfspId\":\"redbank\",\"payerPartyId\":\"0423810475\",\"payerPartyIdType\":\"MSISDN\","
+                        + "\"payeeDfspId\":\"redbank\",\"payeePartyId\":\"0423810478\",\"payeePartyIdType\":\"MSISDN\"}}")));
+        manager.storeBatchFileName(7L, "batch_sub-batch-redbank.csv");
+        manager.storeBatchId(7L, "B-7");
+
+        // before the paying bank reports: no payer claimed
+        manager.checkWorkerIdAndUpdateTransferData(new Batch(7L), 7L, 1000L, false);
+        assertNull(saved.get("r1").getPayerDfspId(), "this bank didn't pay it");
+        assertEquals("0495822412", saved.get("r1").getPayeePartyId(), "the file's payee, until the paying bank reports");
+
+        manager.recordClosedLoopOutcomes(7L, "requestIdStatusMap", "{\"r1\":\"COMPLETED\"}", 3000L);
+        Transfer paid = saved.get("r1");
+        assertEquals("redbank", paid.getPayerDfspId());
+        assertEquals("0423810475", paid.getPayerPartyId(), "the programme's account at the paying bank");
+        assertEquals("redbank", paid.getPayeeDfspId());
+        assertEquals("0423810478", paid.getPayeePartyId());
+
+        // the parent lists the file again, with nothing reported to it: what the paying bank reported stays
+        manager.storeBatchFileName(8L, "batch.csv");
+        manager.storeBatchId(8L, "B-7");
+        manager.checkWorkerIdAndUpdateTransferData(new Batch(8L), 8L, 9000L, true);
+        assertEquals("redbank", saved.get("r1").getPayerDfspId());
+        assertEquals("0423810475", saved.get("r1").getPayerPartyId());
+        assertEquals("0423810478", saved.get("r1").getPayeePartyId());
+    }
 }

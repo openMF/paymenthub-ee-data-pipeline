@@ -214,11 +214,18 @@ public class InflightBatchManager {
             if (isClosedLoop(transaction.getPaymentMode()) && !handedOff) {
                 // the paying bank's outcome of the row, when it has reported one; the status was made up from the
                 // batch's counters, and the mode check was case-sensitive, so no row was recorded (PHEE-486)
+                // until the paying bank reports who it debited and credited, the file's payee stands only for a row
+                // not stored yet: it mustn't replace what the paying bank reported
+                Transfer fromFile = outcomes.hasParties(transaction.getRequestId()) ? null : withoutPayee(transfer);
                 outcomes.applyTo(transfer, transaction.getRequestId());
                 if (batch != null && batch.getStartedAt() != null) {
                     transfer.setStartedAt(batch.getStartedAt());
                 }
                 transfer = updatedExistingRecord(transfer, batchId);
+                if (fromFile != null && transfer.getPayeePartyId() == null) {
+                    transfer.setPayeePartyId(fromFile.getPayeePartyId());
+                    transfer.setPayeePartyIdType(fromFile.getPayeePartyIdType());
+                }
                 if (transfer.getStatus() == null) {
                     transfer.setStatus(TransferStatus.IN_PROGRESS); // listed, not yet paid
                 }
@@ -318,6 +325,7 @@ public class InflightBatchManager {
     /** connector-bulk's variables with the paying bank's outcome of each handed-off row, by request ID (PHEE-486). */
     static final String STATUS_MAP = "requestIdStatusMap";
     static final String ERROR_MAP = "requestIdErrorMap";
+    static final String PARTIES_MAP = "requestIdPartiesMap";
 
     /** bulk-processor's variable on a batch handed off to this bank: the programme batch it pays for (PHEE-486). */
     static final String PROGRAM_BATCH_ID = "programBatchId";
@@ -331,8 +339,17 @@ public class InflightBatchManager {
      * What the paying bank reported for each row of a handed-off CLOSEDLOOP batch: its status and a failed row's reason,
      * by request ID, with the time the importer received them (PHEE-486).
      */
-    record ClosedLoopOutcomes(Map<String, String> statuses, Map<String, String> errors, Long at) {
-        static final ClosedLoopOutcomes NONE = new ClosedLoopOutcomes(Map.of(), Map.of(), null);
+    record ClosedLoopOutcomes(Map<String, String> statuses, Map<String, String> errors, Map<String, Map<String, String>> parties, Long at) {
+        static final ClosedLoopOutcomes NONE = new ClosedLoopOutcomes(Map.of(), Map.of(), Map.of(), null);
+
+        ClosedLoopOutcomes(Map<String, String> statuses, Map<String, String> errors, Long at) {
+            this(statuses, errors, Map.of(), at);
+        }
+
+        boolean hasParties(String requestId) {
+            Map<String, String> row = parties.get(requestId);
+            return row != null && !row.isEmpty();
+        }
 
         /** The reported status, or null for a row with none, or one that isn't a status the transfer table has. */
         TransferStatus statusOf(String requestId) {
@@ -359,6 +376,17 @@ public class InflightBatchManager {
             transfer.setErrorInformation(status == TransferStatus.FAILED ? errors.get(requestId) : null);
             boolean ended = status == TransferStatus.COMPLETED || status == TransferStatus.FAILED;
             transfer.setCompletedAt(ended && at != null ? new Date(at) : null);
+            // the payment the paying bank made: on-us there, from the programme's account at that bank. Not this bank
+            // paying the payee's bank, which a CLOSEDLOOP payment never is; until it reports, no payer is claimed
+            Map<String, String> row = parties.getOrDefault(requestId, Map.of());
+            transfer.setPayerDfspId(row.get("payerDfspId"));
+            transfer.setPayerPartyId(row.get("payerPartyId"));
+            transfer.setPayerPartyIdType(row.get("payerPartyIdType"));
+            if (row.get("payeeDfspId") != null) {
+                transfer.setPayeeDfspId(row.get("payeeDfspId"));
+            }
+            transfer.setPayeePartyId(row.get("payeePartyId"));
+            transfer.setPayeePartyIdType(row.get("payeePartyIdType"));
         }
     }
 
@@ -369,7 +397,8 @@ public class InflightBatchManager {
             return ClosedLoopOutcomes.NONE;
         }
         return new ClosedLoopOutcomes(stringMap(statuses.get().getValue()),
-                storedRow(workflowInstanceKey, ERROR_MAP).map(v -> stringMap(v.getValue())).orElse(Map.of()), statuses.get().getTimestamp());
+                storedRow(workflowInstanceKey, ERROR_MAP).map(v -> stringMap(v.getValue())).orElse(Map.of()),
+                storedRow(workflowInstanceKey, PARTIES_MAP).map(v -> partiesMap(v.getValue())).orElse(Map.of()), statuses.get().getTimestamp());
     }
 
     /**
@@ -382,10 +411,14 @@ public class InflightBatchManager {
         ClosedLoopOutcomes outcomes;
         if (STATUS_MAP.equals(variableName)) {
             Map<String, String> errors = storedRow(workflowInstanceKey, ERROR_MAP).map(v -> stringMap(v.getValue())).orElse(Map.of());
-            outcomes = new ClosedLoopOutcomes(stringMap(value), errors, timestamp);
+            Map<String, Map<String, String>> parties = storedRow(workflowInstanceKey, PARTIES_MAP).map(v -> partiesMap(v.getValue()))
+                    .orElse(Map.of());
+            outcomes = new ClosedLoopOutcomes(stringMap(value), errors, parties, timestamp);
         } else {
             ClosedLoopOutcomes stored = storedOutcomes(workflowInstanceKey);
-            outcomes = new ClosedLoopOutcomes(stored.statuses(), stringMap(value), stored.at());
+            outcomes = ERROR_MAP.equals(variableName)
+                    ? new ClosedLoopOutcomes(stored.statuses(), stringMap(value), stored.parties(), stored.at())
+                    : new ClosedLoopOutcomes(stored.statuses(), stored.errors(), partiesMap(value), stored.at());
         }
         if (outcomes.statuses().isEmpty()) {
             return;
@@ -417,6 +450,30 @@ public class InflightBatchManager {
                         open.getTransactionId(), workflowInstanceKey);
             }
         }
+    }
+
+    /** The file's row without its payee, to put back only when nothing is stored for it. */
+    private static Transfer withoutPayee(Transfer transfer) {
+        Transfer payee = new Transfer();
+        payee.setPayeePartyId(transfer.getPayeePartyId());
+        payee.setPayeePartyIdType(transfer.getPayeePartyIdType());
+        transfer.setPayeePartyId(null);
+        transfer.setPayeePartyIdType(null);
+        return payee;
+    }
+
+    /** A JSON object of JSON objects of strings, by request ID; empty for anything else. */
+    static Map<String, Map<String, String>> partiesMap(String json) {
+        Map<String, Map<String, String>> map = new HashMap<>();
+        try {
+            JsonNode node = json == null ? null : JSON.readTree(json);
+            if (node != null && node.isObject()) {
+                node.fields().forEachRemaining(e -> map.put(e.getKey(), e.getValue().isObject() ? stringMap(e.getValue().toString()) : Map.of()));
+            }
+        } catch (com.fasterxml.jackson.core.JsonProcessingException e) {
+            LOG.error("The paying bank's parties aren't a JSON object, not recorded: {}", e.getMessage());
+        }
+        return map;
     }
 
     /** A JSON object of strings; empty for anything else. */

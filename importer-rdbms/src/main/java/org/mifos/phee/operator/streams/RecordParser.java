@@ -277,7 +277,8 @@ public class RecordParser {
             inflightBatchManager.recordRejectedPayees(workflowInstanceKey, value, timestamp);
         }
 
-        if (variableName.equals(InflightBatchManager.STATUS_MAP) || variableName.equals(InflightBatchManager.ERROR_MAP)) {
+        if (variableName.equals(InflightBatchManager.STATUS_MAP) || variableName.equals(InflightBatchManager.ERROR_MAP)
+                || variableName.equals(InflightBatchManager.PARTIES_MAP)) {
             // the paying bank's outcome of each row of a handed-off CLOSEDLOOP batch (PHEE-486)
             inflightBatchManager.recordClosedLoopOutcomes(workflowInstanceKey, variableName, value, timestamp);
         }
