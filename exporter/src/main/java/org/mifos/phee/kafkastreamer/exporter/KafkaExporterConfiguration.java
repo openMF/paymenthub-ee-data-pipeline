@@ -19,6 +19,7 @@ public class KafkaExporterConfiguration {
 
   public final IndexConfiguration index = new IndexConfiguration();
   public final BulkConfiguration bulk = new BulkConfiguration();
+  public final ProducerConfiguration producer = new ProducerConfiguration();
   public final AuthenticationConfiguration authentication = new AuthenticationConfiguration();
 
   @Override
@@ -31,6 +32,8 @@ public class KafkaExporterConfiguration {
         + index
         + ", bulk="
         + bulk
+        + ", producer="
+        + producer
         + ", authentication="
         + authentication
         + '}';
@@ -155,10 +158,28 @@ public class KafkaExporterConfiguration {
     public int delay = 5;
     // bulk size before flush
     public int size = 1_000;
+    // records held while Kafka hasn't acknowledged them; past either cap the broker retries records later (PHEE-546)
+    public int maxHeldRecords = 10_000;
+    public long maxHeldChars = 64L * 1024 * 1024;
 
     @Override
     public String toString() {
-      return "BulkConfiguration{" + "delay=" + delay + ", size=" + size + '}';
+      return "BulkConfiguration{" + "delay=" + delay + ", size=" + size + ", maxHeldRecords=" + maxHeldRecords
+          + ", maxHeldChars=" + maxHeldChars + '}';
+    }
+  }
+
+  /** Kafka producer timeouts: short, so an outage fails sends instead of blocking the broker's exporter actor (PHEE-546). */
+  public static class ProducerConfiguration {
+    public int maxBlockMs = 5_000;
+    public int requestTimeoutMs = 10_000;
+    // must be at least linger.ms + request.timeout.ms
+    public int deliveryTimeoutMs = 30_000;
+
+    @Override
+    public String toString() {
+      return "ProducerConfiguration{" + "maxBlockMs=" + maxBlockMs + ", requestTimeoutMs=" + requestTimeoutMs
+          + ", deliveryTimeoutMs=" + deliveryTimeoutMs + '}';
     }
   }
 
