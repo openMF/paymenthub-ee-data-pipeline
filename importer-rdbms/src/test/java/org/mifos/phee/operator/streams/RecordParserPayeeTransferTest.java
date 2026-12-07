@@ -40,6 +40,7 @@ class RecordParserPayeeTransferTest {
         TransferTransformerConfig config = new Binder(ConfigurationPropertySources.from(yaml)).bind("transfer", TransferTransformerConfig.class)
                 .get();
         parser = new RecordParser();
+        parser.variableRepository = RecordParserVariableOrderTest.storedVariables(java.util.Map.of());
         parser.transferTransformerConfig = config;
         parser.transferRepository = (TransferRepository) Proxy.newProxyInstance(getClass().getClassLoader(),
                 new Class<?>[] { TransferRepository.class }, (proxy, method, args) -> switch (method.getName()) {

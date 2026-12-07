@@ -12,6 +12,8 @@ import org.mifos.phee.operator.entity.tenant.ThreadLocalContextUtil;
 import org.mifos.phee.operator.entity.transfer.Transfer;
 import org.mifos.phee.operator.entity.transfer.TransferRepository;
 import org.mifos.phee.operator.entity.transfer.TransferStatus;
+import org.mifos.phee.operator.entity.variable.Variable;
+import org.mifos.phee.operator.entity.variable.VariableRepository;
 import org.mifos.phee.operator.file.CsvFileService;
 import org.mifos.phee.operator.file.FileTransferService;
 import org.mifos.phee.operator.util.BatchFormatToTransferMapper;
@@ -54,6 +56,10 @@ public class InflightBatchManager {
 
     @Autowired
     private ApplicationProperties applicationProperties;
+
+    /** Where the file name and batch ID come from when the in-memory entry is gone (PHEE-527). */
+    @Autowired
+    VariableRepository variableRepository;
 
     /**
      * What the importer keeps about a batch workflow while it runs: its file name, batch ID, and whether its
@@ -132,32 +138,12 @@ public class InflightBatchManager {
      * transfers appear at the process's completion instead.
      */
     public void checkWorkerIdAndUpdateTransferData(Batch batch, Long workflowInstanceKey, Long timestamp, boolean processEnd) {
-        recoverFromBatchRow(batch, workflowInstanceKey);
         InflightBatch inflight = inflightBatches.getIfPresent(workflowInstanceKey); // also keeps the entry alive
         if (!processEnd && inflight != null && inflight.transfersListed()) {
             return; // listed already; the process's completion updates them
         }
         if (updateTransferTableForBatch(batch, workflowInstanceKey, processEnd ? timestamp : null)) {
             inflightBatches.asMap().computeIfPresent(workflowInstanceKey, (key, entry) -> entry.listed());
-        }
-    }
-
-    /**
-     * The file name and batch ID are kept in memory, from the workflow's variable records. After an importer restart
-     * those records have been consumed, so a batch still running had neither, and never got its final transfer pass
-     * (PHEE-522). The batch row has both (requestFile is mapped from the filename variable); it's used when
-     * the row is this workflow's own. A sub-batch workflow can be handed its parent's row, whose file isn't its own.
-     */
-    void recoverFromBatchRow(Batch batch, Long workflowInstanceKey) {
-        if (batch == null || !workflowInstanceKey.equals(batch.getWorkflowInstanceKey())) {
-            return;
-        }
-        if (getBatchFileName(workflowInstanceKey) == null && batch.getRequestFile() != null && !batch.getRequestFile().isBlank()) {
-            logger.info("Batch workflow {}: file name {} taken from the batch row", workflowInstanceKey, batch.getRequestFile());
-            storeBatchFileName(workflowInstanceKey, batch.getRequestFile());
-        }
-        if (getBatchId(workflowInstanceKey) == null && batch.getBatchId() != null) {
-            storeBatchId(workflowInstanceKey, batch.getBatchId());
         }
     }
 
@@ -193,7 +179,7 @@ public class InflightBatchManager {
             transfer.setCompletedAt(completeTimestamp == null ? null : new Date(completeTimestamp));
             transfer.setTransactionId(transaction.getRequestId());
             transfer.setClientCorrelationId(UUID.randomUUID().toString());
-            if (matcher.matches()) {
+            if (matcher.matches() && isDfspSuffix(matcher.group(1))) {
                 String payeeDfspId = matcher.group(1);
                 transfer.setPayeeDfspId(payeeDfspId);
             }
@@ -240,6 +226,15 @@ public class InflightBatchManager {
                         workflowInstanceKey);
             }
         }
+    }
+
+    /**
+     * Whether a sub-batch file's suffix names the payee DFSP. Party lookup splits a batch by payee DFSP
+     * ({@code ..._sub-batch-bluebank.csv}); splitting by size numbers the sub-batches ({@code ..._sub-batch-1.csv}), and
+     * that number was taken as the payee DFSP (PHEE-526).
+     */
+    static boolean isDfspSuffix(String suffix) {
+        return suffix != null && !suffix.isBlank() && !suffix.chars().allMatch(Character::isDigit);
     }
 
     public Transfer updatedExistingRecord(Transfer transfer, String batchId) {
@@ -343,18 +338,47 @@ public class InflightBatchManager {
             }
         }
 
+    /**
+     * The workflow's batch file name: from memory, or, after an importer restart has emptied it, from the workflow's
+     * own {@code filename} variable (PHEE-522, PHEE-527). Not the batch row's requestFile: a sub-batch workflow
+     * shares its parent's row, and writes its own file name there.
+     */
     public String getBatchFileName(Long workflowKey) {
         InflightBatch inflight = inflightBatches.getIfPresent(workflowKey);
-        return inflight == null ? null : inflight.fileName();
+        if (inflight != null && inflight.fileName() != null) {
+            return inflight.fileName();
+        }
+        String stored = storedVariable(workflowKey, "filename");
+        if (stored != null) {
+            logger.info("Batch workflow {}: file name {} taken from its stored variable", workflowKey, stored);
+            storeBatchFileName(workflowKey, stored);
+        }
+        return stored;
     }
 
     public void storeBatchId(Long workflowKey, String batchId) {
         inflightBatches.asMap().merge(workflowKey, new InflightBatch(null, batchId, false), (old, added) -> old.withBatchId(batchId));
     }
 
+    /** The workflow's batch ID: from memory, or from its stored {@code batchId} variable (PHEE-527). */
     public String getBatchId(Long workflowKey) {
         InflightBatch inflight = inflightBatches.getIfPresent(workflowKey);
-        return inflight == null ? null : inflight.batchId();
+        if (inflight != null && inflight.batchId() != null) {
+            return inflight.batchId();
+        }
+        String stored = storedVariable(workflowKey, "batchId");
+        if (stored != null) {
+            storeBatchId(workflowKey, stored);
+        }
+        return stored;
+    }
+
+    private String storedVariable(Long workflowKey, String name) {
+        if (variableRepository == null || workflowKey == null) {
+            return null;
+        }
+        return variableRepository.findFirstByWorkflowInstanceKeyAndNameOrderByTimestampDesc(workflowKey, name).map(Variable::getValue)
+                .filter(v -> !v.isBlank() && !"null".equals(v)).orElse(null);
     }
 
     public void storeBatchFileName(Long workflowKey, String filename) {

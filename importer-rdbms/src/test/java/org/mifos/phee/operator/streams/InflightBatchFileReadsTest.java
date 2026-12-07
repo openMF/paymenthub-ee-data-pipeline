@@ -212,13 +212,29 @@ class InflightBatchFileReadsTest {
         assertNotNull(ticking.getBatchFileName(5L));
     }
 
-    // ── PHEE-522: after a restart, the file name comes from the batch row ──
+    // ── PHEE-522, PHEE-527: after a restart, the file name and batch ID come from the workflow's stored variables ──
+
+    /** Stored variables, by (workflow instance key, name). */
+    private static org.mifos.phee.operator.entity.variable.VariableRepository variables(Map<String, String> byKeyAndName) {
+        return (org.mifos.phee.operator.entity.variable.VariableRepository) Proxy.newProxyInstance(
+                org.mifos.phee.operator.entity.variable.VariableRepository.class.getClassLoader(),
+                new Class<?>[] {org.mifos.phee.operator.entity.variable.VariableRepository.class},
+                (proxy, method, args) -> switch (method.getName()) {
+                    case "findFirstByWorkflowInstanceKeyAndNameOrderByTimestampDesc" ->
+                            Optional.ofNullable(byKeyAndName.get(args[0] + "/" + args[1]))
+                                    .map(v -> new org.mifos.phee.operator.entity.variable.Variable().withWorkflowInstanceKey((Long) args[0])
+                                            .withName((String) args[1]).withValue(v));
+                    case "hashCode" -> System.identityHashCode(proxy);
+                    case "equals" -> proxy == args[0];
+                    case "toString" -> "VariableRepository fake";
+                    default -> throw new UnsupportedOperationException(method.getName());
+                });
+    }
 
     @Test
-    void afterARestartTheFileNameComesFromTheWorkflowsOwnBatchRow() {
+    void afterARestartTheFileNameAndBatchIdComeFromTheWorkflowsStoredVariables() throws Exception {
+        set("variableRepository", variables(Map.of("11/filename", "abc_batch.csv", "11/batchId", "B-11")));
         Batch batch = new Batch(11L); // the cache is empty, as after a restart
-        batch.setRequestFile("abc_batch.csv");
-        batch.setBatchId("B-11");
 
         manager.checkWorkerIdAndUpdateTransferData(batch, 11L, 5000L, true);
 
@@ -228,13 +244,22 @@ class InflightBatchFileReadsTest {
     }
 
     @Test
-    void aSubBatchWorkflowDoesNotTakeItsParentsFile() {
+    void theBatchRowsRequestFileIsNotUsed_aSiblingWorkflowMayHaveWrittenIt() throws Exception {
+        set("variableRepository", variables(Map.of()));
         Batch parent = new Batch(12L);
-        parent.setRequestFile("parent.csv");
+        parent.setRequestFile("sibling_sub-batch-2.csv"); // written by another workflow sharing the row
 
-        manager.checkWorkerIdAndUpdateTransferData(parent, 13L, 5000L, true); // workflow 13 was handed workflow 12's row
+        manager.checkWorkerIdAndUpdateTransferData(parent, 12L, 5000L, true);
 
         assertEquals(0, files.downloads);
-        assertNull(manager.getBatchFileName(13L));
+        assertNull(manager.getBatchFileName(12L));
+    }
+
+    @Test
+    void theCacheIsUsedFirst() throws Exception {
+        set("variableRepository", variables(Map.of("14/filename", "stale.csv")));
+        manager.storeBatchFileName(14L, "current.csv");
+
+        assertEquals("current.csv", manager.getBatchFileName(14L));
     }
 }

@@ -33,6 +33,10 @@ public class Variable {
     @Column(name = "TIMESTAMP")
     private Long timestamp;
 
+    /** The Zeebe record's position: the order of a workflow's records (PHEE-528; bff migration V47). */
+    @Column(name = "POSITION")
+    private Long position;
+
     @Lob
     @Column(name = "VALUE")
     private String value;

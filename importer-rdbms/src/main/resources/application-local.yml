@@ -992,6 +992,12 @@ transfer:
       direction: OUTGOING
       type: TRANSFER
       transformers:
+        # the payer and payee FSPs, as PayerFundTransfer maps them: redbank pays through this flow and its
+        # transfers showed neither (PHEE-524)
+        - field: payeeDfspId
+          variableName: destinationFspId
+        - field: payerDfspId
+          variableName: tenantId
         - field: amount
           variableName: channelRequest
           jsonPath: $.amount.amount
@@ -1026,6 +1032,12 @@ transfer:
       direction: OUTGOING
       type: TRANSFER
       transformers:
+        # the payer and payee FSPs, as PayerFundTransfer maps them: redbank pays through this flow and its
+        # transfers showed neither (PHEE-524)
+        - field: payeeDfspId
+          variableName: destinationFspId
+        - field: payerDfspId
+          variableName: tenantId
         - field: amount
           variableName: channelRequest
           jsonPath: $.amount.amount
@@ -1230,6 +1242,12 @@ transfer:
       direction: OUTGOING
       type: TRANSFER
       transformers:
+        # the payer and payee FSPs, as PayerFundTransfer maps them: redbank pays through this flow and its
+        # transfers showed neither (PHEE-524)
+        - field: payeeDfspId
+          variableName: destinationFspId
+        - field: payerDfspId
+          variableName: tenantId
         - field: amount
           variableName: channelRequest
           jsonPath: $.amount.amount
@@ -1264,6 +1282,12 @@ transfer:
       direction: OUTGOING
       type: TRANSFER
       transformers:
+        # the payer and payee FSPs, as PayerFundTransfer maps them: redbank pays through this flow and its
+        # transfers showed neither (PHEE-524)
+        - field: payeeDfspId
+          variableName: destinationFspId
+        - field: payerDfspId
+          variableName: tenantId
         - field: amount
           variableName: channelRequest
           jsonPath: $.amount.amount

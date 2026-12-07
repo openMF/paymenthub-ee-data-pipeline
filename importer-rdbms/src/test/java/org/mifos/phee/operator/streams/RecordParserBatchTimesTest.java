@@ -34,6 +34,7 @@ class RecordParserBatchTimesTest {
     @BeforeEach
     void setUp() throws Exception {
         parser = new RecordParser();
+        parser.variableRepository = RecordParserVariableOrderTest.storedVariables(java.util.Map.of());
 
         TransferTransformerConfig.Flow flow = new TransferTransformerConfig.Flow();
         flow.setName(BPMN);

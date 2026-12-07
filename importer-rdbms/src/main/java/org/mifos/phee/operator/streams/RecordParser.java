@@ -18,6 +18,7 @@ import org.mifos.phee.operator.entity.transfer.Transfer;
 import org.mifos.phee.operator.entity.transfer.TransferRepository;
 import org.mifos.phee.operator.entity.transfer.TransferStatus;
 import org.mifos.phee.operator.entity.variable.Variable;
+import org.mifos.phee.operator.entity.variable.VariableRepository;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.commons.text.StringEscapeUtils;
 import org.apache.logging.log4j.util.Strings;
@@ -67,6 +68,9 @@ public class RecordParser {
 
     @Autowired
     BatchRepository batchRepository;
+
+    @Autowired
+    VariableRepository variableRepository;
 
     @Autowired
     OutboundMessagesRepository outboundMessagesRepository;
@@ -148,7 +152,8 @@ public class RecordParser {
                 }
                 if (isFailedEnd(bpmnElementType, intent, elementId)) {
                     logger.warn("Batch {} ended at failure event {}", batch.getBatchId(), elementId);
-                    batch.setNote(FAILED_BATCH_NOTE + ": " + elementId);
+                    batch.setNote(failedNote(elementId, storedValue(workflowInstanceKey, "errorCode"),
+                            storedValue(workflowInstanceKey, "errorDescription")));
                 }
             }
             constantTransformers.forEach(it -> applyTransformer(batch, null, null, it));
@@ -171,6 +176,32 @@ public class RecordParser {
 
     /** Batch note for a batch whose flow failed; same text the incident path writes. */
     static final String FAILED_BATCH_NOTE = "Failed Batch Request";
+
+    /** The batches table's NOTE column is varchar(255). */
+    static final int NOTE_LENGTH = 255;
+
+    /**
+     * "Failed Batch Request: <end event>", then why, when the flow says: bulk-processor sets errorCode (e.g.
+     * BATCH_ACCOUNT_LOOKUP_FAILED) and errorDescription. The bff recognises a failed batch by the prefix, so the
+     * reason can follow it (PHEE-512: a failed batch carried no reason).
+     */
+    static String failedNote(String elementId, String errorCode, String errorDescription) {
+        StringBuilder note = new StringBuilder(FAILED_BATCH_NOTE).append(": ").append(elementId);
+        if (errorCode != null && !errorCode.isBlank()) {
+            note.append(" (").append(errorCode);
+            if (errorDescription != null && !errorDescription.isBlank()) {
+                note.append(": ").append(errorDescription);
+            }
+            note.append(')');
+        }
+        return note.length() <= NOTE_LENGTH ? note.toString() : note.substring(0, NOTE_LENGTH - 1) + "…";
+    }
+
+    /** A workflow variable's stored value, unquoted, or null. */
+    String storedValue(Long workflowInstanceKey, String name) {
+        return variableRepository.findFirstByWorkflowInstanceKeyAndNameOrderByTimestampDesc(workflowInstanceKey, name).map(Variable::getValue)
+                .filter(v -> !"null".equals(v)).orElse(null);
+    }
 
     /** True for a completing end event whose id contains "Failed", the convention transfers already use. */
     static boolean isFailedEnd(String bpmnElementType, String intent, String elementId) {
@@ -211,12 +242,23 @@ public class RecordParser {
         String variableValue = recordDocument.read("$.value.value", String.class);
         String value = variableValue.startsWith("\"") && variableValue.endsWith("\"") ? StringEscapeUtils.unescapeJson(variableValue.substring(1, variableValue.length() - 1)) : variableValue;
 
+        Long position = recordPosition(recordDocument);
+        if (isOlderThanStored(workflowInstanceKey, variableName, timestamp, position)) {
+            // a duplicate or out-of-order record (a broker restart re-exports from the last acknowledged position):
+            // storing it, or copying it onto the transfer, would overwrite a newer value (PHEE-525). The order
+            // is the broker's clock, so a clock that went back would also land here: WARN, so it can be seen.
+            logger.warn("Skipping variable {} of instance {}: its record ({}) is older than the stored value", variableName,
+                    workflowInstanceKey, timestamp);
+            return List.of();
+        }
+
         List<Object> results = List.of(
                 new Variable()
                         .withWorkflowInstanceKey(workflowInstanceKey)
                         .withName(variableName)
                         .withWorkflowKey(workflowKey)
                         .withTimestamp(timestamp)
+                        .withPosition(position)
                         .withValue(value));
 
         if(variableName.equals("subBatchDetails")) {
@@ -244,6 +286,36 @@ public class RecordParser {
         matchTransformerForFlowType(flowType, bpmn, sample, matchingTransformers, variableName, value, fieldValue(variableValue, value), workflowInstanceKey);
 
         return results;
+    }
+
+    /** Whether a newer record of this variable is already stored. Records at the same millisecond aren't older. */
+    boolean isOlderThanStored(Long workflowInstanceKey, String variableName, Long timestamp) {
+        return isOlderThanStored(workflowInstanceKey, variableName, timestamp, null);
+    }
+
+    /**
+     * Whether a newer record of this variable is already stored. By record position when both have one: a workflow's
+     * records keep their partition's order, which the broker's wall clock may not (PHEE-528). Otherwise by
+     * timestamp, as rows stored before the position column have none. The same position or millisecond isn't older.
+     */
+    boolean isOlderThanStored(Long workflowInstanceKey, String variableName, Long timestamp, Long position) {
+        return variableRepository.findFirstByWorkflowInstanceKeyAndNameOrderByTimestampDesc(workflowInstanceKey, variableName)
+                .map(stored -> {
+                    if (position != null && stored.getPosition() != null) {
+                        return stored.getPosition() > position;
+                    }
+                    return timestamp != null && stored.getTimestamp() != null && stored.getTimestamp() > timestamp;
+                }).orElse(false);
+    }
+
+    /** The record's position, or null when the record has none (it always has, from the exporter). */
+    static Long recordPosition(DocumentContext record) {
+        try {
+            Number position = record.read("$.position");
+            return position == null ? null : position.longValue();
+        } catch (com.jayway.jsonpath.PathNotFoundException e) {
+            return null;
+        }
     }
 
     @Transactional
