@@ -401,7 +401,8 @@ public class InflightBatchManager {
     private ClosedLoopOutcomes storedOutcomes(Long workflowInstanceKey) {
         Optional<Variable> file = storedRow(workflowInstanceKey, OUTCOMES_FILE);
         if (file.isPresent()) {
-            return outcomesFromFile(file.get().getValue(), file.get().getTimestamp());
+            // unreadable now: the retry of the file records them when it can be read
+            return outcomesFromFile(file.get().getValue(), file.get().getTimestamp()).orElse(ClosedLoopOutcomes.NONE);
         }
         Optional<Variable> statuses = storedRow(workflowInstanceKey, STATUS_MAP);
         if (statuses.isEmpty()) {
@@ -440,37 +441,69 @@ public class InflightBatchManager {
         }
     }
 
+    /** An outcomes file not read yet, retried by {@link OutcomeFileRetry} (PHEE-486). */
+    public record PendingOutcomes(String file, Long timestamp, String tenant, int attempts) {}
+
+    private final java.util.concurrent.ConcurrentMap<Long, PendingOutcomes> pendingOutcomes = new java.util.concurrent.ConcurrentHashMap<>();
+
     /**
      * Records the paying bank's outcomes when connector-bulk's {@code handOffOutcomesFile} arrives: the rows are listed
-     * again from the batch file with the outcomes read from that file (PHEE-486).
+     * again from the batch file with the outcomes read from that file (PHEE-486). A file, or batch file, that can't be
+     * read now is kept for {@link OutcomeFileRetry}: the record is processed once, and a short outage of the store lost
+     * the outcomes for good, leaving the rows ongoing.
      */
     public void recordClosedLoopOutcomesFile(Long workflowInstanceKey, String value, Long timestamp) {
-        ClosedLoopOutcomes outcomes = outcomesFromFile(value, timestamp);
-        if (outcomes.statuses().isEmpty()) {
-            logger.warn("Batch workflow {}: no outcomes read from the paying bank's file {}; not recorded", workflowInstanceKey, value);
-            return;
-        }
-        if (!updateTransferTableForBatch(null, workflowInstanceKey, null, outcomes)) {
-            logger.warn("Batch workflow {}: the paying bank's outcomes arrived, but the batch file couldn't be read; not recorded",
-                    workflowInstanceKey);
+        if (recordOutcomesFile(workflowInstanceKey, value, timestamp)) {
+            pendingOutcomes.remove(workflowInstanceKey);
+        } else {
+            pendingOutcomes.merge(workflowInstanceKey, new PendingOutcomes(value, timestamp, ThreadLocalContextUtil.getTenantName(), 1),
+                    (earlier, now) -> new PendingOutcomes(value, timestamp, earlier.tenant(), earlier.attempts() + 1));
+            logger.warn("Batch workflow {}: the paying bank's outcomes ({}) couldn't be recorded yet; tried again shortly", workflowInstanceKey,
+                    value);
         }
     }
 
-    /** The outcomes in the named file in the bucket; none when it can't be downloaded or read (logged). */
-    private ClosedLoopOutcomes outcomesFromFile(String value, Long timestamp) {
+    /** The outcomes files not read yet, by batch workflow. */
+    public java.util.Map<Long, PendingOutcomes> pendingOutcomes() {
+        return java.util.Map.copyOf(pendingOutcomes);
+    }
+
+    /** Stops retrying a workflow's outcomes file. */
+    public void abandonPendingOutcomes(Long workflowInstanceKey) {
+        pendingOutcomes.remove(workflowInstanceKey);
+    }
+
+    /** @return whether the outcomes were recorded, or there were none to record; false when a file couldn't be read */
+    private boolean recordOutcomesFile(Long workflowInstanceKey, String value, Long timestamp) {
+        Optional<ClosedLoopOutcomes> outcomes = outcomesFromFile(value, timestamp);
+        if (outcomes.isEmpty()) {
+            return false;
+        }
+        if (outcomes.get().statuses().isEmpty()) {
+            logger.warn("Batch workflow {}: the paying bank's file {} has no outcomes; nothing recorded", workflowInstanceKey, value);
+            return true;
+        }
+        return updateTransferTableForBatch(null, workflowInstanceKey, null, outcomes.get());
+    }
+
+    /**
+     * The outcomes in the named file in the bucket: none for no file named, empty when it can't be downloaded or read
+     * (logged).
+     */
+    private Optional<ClosedLoopOutcomes> outcomesFromFile(String value, Long timestamp) {
         if (value == null || strip(value).isBlank()) {
-            return ClosedLoopOutcomes.NONE;
+            return Optional.of(ClosedLoopOutcomes.NONE);
         }
         String name = strip(value);
         String localPath = fileTransferService.downloadFile(name, applicationProperties.bucketName());
         if (localPath == null) {
-            return ClosedLoopOutcomes.NONE;
+            return Optional.empty();
         }
         try {
-            return parseOutcomes(java.nio.file.Files.readString(java.nio.file.Path.of(localPath)), timestamp);
+            return Optional.of(parseOutcomes(java.nio.file.Files.readString(java.nio.file.Path.of(localPath)), timestamp));
         } catch (java.io.IOException e) {
             logger.error("Could not read the paying bank's outcomes file {}: {}", name, e.toString());
-            return ClosedLoopOutcomes.NONE;
+            return Optional.empty();
         } finally {
             new java.io.File(localPath).delete();
         }
@@ -570,7 +603,9 @@ public class InflightBatchManager {
         Date when = timestamp == null ? new Date() : new Date(timestamp);
         List<Transfer> transfers = rejectedPayeeTransfers(json, batchId, workflowInstanceKey, when, ThreadLocalContextUtil.getTenantName());
         for (Transfer transfer : transfers) {
-            transferRepository.save(updatedExistingRecord(transfer, transfer.getBatchId()));
+            // the row the batch file listed under the batch, if it did, else one already filed where the payee's rejection
+            // says: a row rejected before a CLOSEDLOOP hand-off moves from the batch to its sub-batch (PHEE-486)
+            transferRepository.save(updatedExistingRecord(transfer, batchId));
         }
         if (!transfers.isEmpty()) {
             logger.info("Batch workflow {}: {} payees the account lookup left out recorded as failed", workflowInstanceKey, transfers.size());

@@ -555,4 +555,31 @@ class InflightBatchFileReadsTest {
         assertEquals(0, InflightBatchManager.parseOutcomes("not json", 1L).statuses().size());
         assertEquals(1, InflightBatchManager.parseOutcomes("{\"statuses\":{\"r1\":\"COMPLETED\"}}", 1L).statuses().size());
     }
+
+    @Test
+    void anOutcomesFileThatCantBeReadIsKeptAndRecordedWhenItCanBe() throws Exception {
+        // PHEE-486 review: a failed read lost the outcomes for good, and the rows stayed ongoing
+        Map<String, Transfer> saved = new LinkedHashMap<>();
+        RowsCsv csv = new RowsCsv();
+        csv.rows = List.of(closedLoop("r1"));
+        set("csvFileService", csv);
+        set("transferRepository", repository(saved));
+        set("variableRepository", variables(Map.of()));
+        FileTransferService readable = withOutcomesFile("{\"statuses\":{\"r1\":\"COMPLETED\"}}");
+        boolean[] storeDown = { true };
+        set("fileTransferService", (FileTransferService) (name, bucket) -> storeDown[0] && name.startsWith("Outcomes_") ? null
+                : readable.downloadFile(name, bucket));
+        manager.storeBatchFileName(7L, "batch_sub-batch-redbank.csv");
+        manager.storeBatchId(7L, "B-7");
+
+        manager.recordClosedLoopOutcomesFile(7L, "Outcomes_batch_sub-batch-redbank.json", 3000L);
+        assertEquals(1, manager.pendingOutcomes().get(7L).attempts());
+        assertNull(saved.get("r1"));
+
+        storeDown[0] = false;
+        manager.recordClosedLoopOutcomesFile(7L, "Outcomes_batch_sub-batch-redbank.json", 3000L);
+
+        assertEquals(TransferStatus.COMPLETED, saved.get("r1").getStatus());
+        assertEquals(0, manager.pendingOutcomes().size());
+    }
 }
