@@ -33,6 +33,9 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 
 import java.math.BigDecimal;
+import java.util.Locale;
+import java.util.Set;
+import java.util.TreeSet;
 import java.util.Date;
 import java.util.List;
 import java.util.Optional;
@@ -176,6 +179,7 @@ public class InflightBatchManager {
         if (transactionList == null) {
             return false; // unreadable (logged by the CSV service): tried again at the next element
         }
+        setCurrency(batch, getBatchId(workflowInstanceKey), transactionList);
         java.util.Set<String> inFile = new java.util.HashSet<>();
         for (Transaction transaction : transactionList) {
             inFile.add(transaction.getRequestId());
@@ -215,6 +219,60 @@ public class InflightBatchManager {
         }
         return true;
     }
+
+    /**
+     * Sets the batch's currency from its file's rows, once, and gives it to its sub-batches that have none yet
+     * (PHEE-529). bulk-processor rejects a file that mixes currencies; one that got through anyway leaves the
+     * currency unset rather than picking one.
+     */
+    private void setCurrency(Batch batch, String batchId, List<Transaction> transactions) {
+        if (batch == null || batch.getCurrency() != null) {
+            return;
+        }
+        String currency = currencyOf(transactions);
+        if (currency == null) {
+            return;
+        }
+        batch.setCurrency(currency);
+        if (batchId != null && batch.getSubBatchId() == null) {
+            for (Batch subBatch : batchRepository.findAllByBatchIdAndSubBatchIdIsNotNull(batchId)) {
+                if (subBatch.getCurrency() == null) {
+                    subBatch.setCurrency(currency);
+                    batchRepository.save(subBatch);
+                }
+            }
+        }
+    }
+
+    /**
+     * The rows' one currency, as an upper-case ISO 4217 code; null when no row has one, when they disagree, or when a
+     * value isn't three letters (logged). The column is varchar(3): a longer value would fail the whole record group's
+     * transaction, and the batch would never show completed.
+     */
+    static String currencyOf(List<Transaction> transactions) {
+        Set<String> currencies = new TreeSet<>();
+        for (Transaction transaction : transactions) {
+            if (transaction.getCurrency() != null && !transaction.getCurrency().isBlank()) {
+                currencies.add(transaction.getCurrency().trim().toUpperCase(Locale.ROOT));
+            }
+        }
+        if (currencies.size() > 1) {
+            LOG.warn("Batch file mixes currencies {}; the batch's currency is left unset", currencies);
+            return null;
+        }
+        if (currencies.isEmpty()) {
+            return null;
+        }
+        String currency = currencies.iterator().next();
+        if (!ISO_CURRENCY.matcher(currency).matches()) {
+            LOG.warn("Batch file's currency {} isn't an ISO 4217 code; the batch's currency is left unset", currency);
+            return null;
+        }
+        return currency;
+    }
+
+    private static final Logger LOG = LoggerFactory.getLogger(InflightBatchManager.class);
+    private static final Pattern ISO_CURRENCY = Pattern.compile("[A-Z]{3}");
 
     /**
      * bulk-processor rewrites the batch file as the batch runs (account lookup drops payees it can't find). A transfer

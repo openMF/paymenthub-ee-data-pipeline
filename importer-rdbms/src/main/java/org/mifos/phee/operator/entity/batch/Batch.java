@@ -9,6 +9,7 @@ import lombok.Getter;
 import lombok.NoArgsConstructor;
 import lombok.Setter;
 import org.eclipse.persistence.annotations.Index;
+import java.math.BigDecimal;
 import java.util.Date;
 
 @Entity
@@ -44,16 +45,16 @@ public class Batch extends AbstractPersistableCustom<Long> {
     private Long completed;
 
     @Column(name = "TOTAL_AMOUNT")
-    private Long totalAmount;
+    private BigDecimal totalAmount;
 
     @Column(name = "ONGOING_AMOUNT")
-    private Long ongoingAmount;
+    private BigDecimal ongoingAmount;
 
     @Column(name = "FAILED_AMOUNT")
-    private Long failedAmount;
+    private BigDecimal failedAmount;
 
     @Column(name = "COMPLETED_AMOUNT")
-    private Long completedAmount;
+    private BigDecimal completedAmount;
 
     @Column(name = "RESULT_FILE")
     private String resultFile;
@@ -90,10 +91,14 @@ public class Batch extends AbstractPersistableCustom<Long> {
     private String correlationId;
 
     @Column(name = "APPROVED_AMOUNT")
-    private Long approvedAmount;
+    private BigDecimal approvedAmount;
 
     @Column(name = "APPROVED_COUNT")
     private Long approvedCount;
+
+    /** ISO 4217 code: one per batch, from its file's rows; a sub-batch has its parent's (PHEE-529). */
+    @Column(name = "CURRENCY")
+    private String currency;
 
     public Batch(Long workflowInstanceKey) {
         this.workflowInstanceKey = workflowInstanceKey;
