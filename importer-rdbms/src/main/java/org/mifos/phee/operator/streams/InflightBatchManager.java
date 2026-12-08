@@ -570,7 +570,7 @@ public class InflightBatchManager {
         Date when = timestamp == null ? new Date() : new Date(timestamp);
         List<Transfer> transfers = rejectedPayeeTransfers(json, batchId, workflowInstanceKey, when, ThreadLocalContextUtil.getTenantName());
         for (Transfer transfer : transfers) {
-            transferRepository.save(updatedExistingRecord(transfer, batchId));
+            transferRepository.save(updatedExistingRecord(transfer, transfer.getBatchId()));
         }
         if (!transfers.isEmpty()) {
             logger.info("Batch workflow {}: {} payees the account lookup left out recorded as failed", workflowInstanceKey, transfers.size());
@@ -600,7 +600,10 @@ public class InflightBatchManager {
             transfer.setTransactionId(requestId);
             transfer.setClientCorrelationId(requestId);
             transfer.setWorkflowInstanceKey(workflowInstanceKey);
-            transfer.setBatchId(batchId);
+            // a row rejected when its sub-batch was checked before a CLOSEDLOOP hand-off is the sub-batch's: under the
+            // batch it was counted twice, there and in the sub-batch's figures (PHEE-486)
+            String subBatchId = payee.path("subBatchId").asText(null);
+            transfer.setBatchId(subBatchId == null || subBatchId.isBlank() ? batchId : subBatchId);
             transfer.setStatus(TransferStatus.FAILED);
             transfer.setPayerDfspId(payerDfspId);
             transfer.setPayeePartyId(payee.path("payeeFunctionalID").asText(null));

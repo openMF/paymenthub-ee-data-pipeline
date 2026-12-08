@@ -99,4 +99,16 @@ class RejectedPayeesTest {
 
         assertTrue(rows.isEmpty());
     }
+
+    @Test
+    void aRowRejectedBeforeACLOSEDLOOPHandOffIsFiledUnderItsSubBatch() {
+        // PHEE-486: under the batch it was counted twice, there and in the sub-batch's figures
+        List<Transfer> transfers = InflightBatchManager.rejectedPayeeTransfers("[{\"instructionID\":\"r1\",\"status\":\"RJCT\","
+                + "\"reasonCode\":\"AM04\",\"failureReason\":\"short\",\"amount\":\"10\",\"currency\":\"USD\","
+                + "\"subBatchId\":\"sub-1\"},{\"instructionID\":\"r2\",\"reasonCode\":\"AC03\"}]", "batch-1", 42L, new Date(0), "greenbank");
+
+        assertEquals("sub-1", transfers.get(0).getBatchId());
+        assertEquals("RJCT AM04: short", transfers.get(0).getErrorInformation());
+        assertEquals("batch-1", transfers.get(1).getBatchId());
+    }
 }
