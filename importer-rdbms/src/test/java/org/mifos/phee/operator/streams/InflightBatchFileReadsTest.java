@@ -510,4 +510,49 @@ class InflightBatchFileReadsTest {
         assertEquals("0423810475", saved.get("r1").getPayerPartyId());
         assertEquals("0423810478", saved.get("r1").getPayeePartyId());
     }
+
+    /** The batch file as before, and an outcomes file with the given content. */
+    private static FileTransferService withOutcomesFile(String json) {
+        return (fileName, bucket) -> {
+            if (!fileName.startsWith("Outcomes_")) {
+                return "/tmp/batch.csv";
+            }
+            try {
+                java.nio.file.Path path = java.nio.file.Files.createTempFile("outcomes", ".json");
+                java.nio.file.Files.writeString(path, json);
+                return path.toString();
+            } catch (java.io.IOException e) {
+                throw new IllegalStateException(e);
+            }
+        };
+    }
+
+    @Test
+    void thePayingBanksOutcomesAreReadFromTheFileConnectorBulkNames() throws Exception {
+        // PHEE-486: a large hand-off's outcomes didn't fit one Zeebe message as variables
+        Map<String, Transfer> saved = new LinkedHashMap<>();
+        RowsCsv csv = new RowsCsv();
+        csv.rows = List.of(closedLoop("r1"), closedLoop("r2"));
+        set("csvFileService", csv);
+        set("transferRepository", repository(saved));
+        set("variableRepository", variables(Map.of()));
+        set("fileTransferService", withOutcomesFile("{\"statuses\":{\"r1\":\"COMPLETED\",\"r2\":\"FAILED\"},"
+                + "\"errors\":{\"r2\":\"account closed\"},\"parties\":{\"r1\":{\"payerDfspId\":\"redbank\"}}}"));
+        manager.storeBatchFileName(7L, "batch_sub-batch-redbank.csv");
+        manager.storeBatchId(7L, "B-7");
+
+        manager.recordClosedLoopOutcomesFile(7L, "\"Outcomes_batch_sub-batch-redbank.json\"", 3000L);
+
+        assertEquals(TransferStatus.COMPLETED, saved.get("r1").getStatus());
+        assertEquals("redbank", saved.get("r1").getPayerDfspId());
+        assertEquals(TransferStatus.FAILED, saved.get("r2").getStatus());
+        assertEquals("account closed", saved.get("r2").getErrorInformation());
+    }
+
+    @Test
+    void anOutcomesFileThatIsntAnObjectRecordsNothing() {
+        assertEquals(0, InflightBatchManager.parseOutcomes("[1,2]", 1L).statuses().size());
+        assertEquals(0, InflightBatchManager.parseOutcomes("not json", 1L).statuses().size());
+        assertEquals(1, InflightBatchManager.parseOutcomes("{\"statuses\":{\"r1\":\"COMPLETED\"}}", 1L).statuses().size());
+    }
 }

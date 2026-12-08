@@ -327,6 +327,13 @@ public class InflightBatchManager {
     static final String ERROR_MAP = "requestIdErrorMap";
     static final String PARTIES_MAP = "requestIdPartiesMap";
 
+    /**
+     * connector-bulk's variable naming the file in the bucket with those outcomes, {@code {"statuses", "errors",
+     * "parties"}}: as variables, a large hand-off's didn't fit one Zeebe message (PHEE-486). The maps are still read
+     * from workflows that sent them.
+     */
+    static final String OUTCOMES_FILE = "handOffOutcomesFile";
+
     /** bulk-processor's variable on a batch handed off to this bank: the programme batch it pays for (PHEE-486). */
     static final String PROGRAM_BATCH_ID = "programBatchId";
 
@@ -392,6 +399,10 @@ public class InflightBatchManager {
 
     /** The outcomes in the workflow's stored variables; none when it has none (it isn't a hand-off). */
     private ClosedLoopOutcomes storedOutcomes(Long workflowInstanceKey) {
+        Optional<Variable> file = storedRow(workflowInstanceKey, OUTCOMES_FILE);
+        if (file.isPresent()) {
+            return outcomesFromFile(file.get().getValue(), file.get().getTimestamp());
+        }
         Optional<Variable> statuses = storedRow(workflowInstanceKey, STATUS_MAP);
         if (statuses.isEmpty()) {
             return ClosedLoopOutcomes.NONE;
@@ -426,6 +437,58 @@ public class InflightBatchManager {
         if (!updateTransferTableForBatch(null, workflowInstanceKey, null, outcomes)) {
             logger.warn("Batch workflow {}: the paying bank's outcomes arrived, but the batch file couldn't be read; not recorded",
                     workflowInstanceKey);
+        }
+    }
+
+    /**
+     * Records the paying bank's outcomes when connector-bulk's {@code handOffOutcomesFile} arrives: the rows are listed
+     * again from the batch file with the outcomes read from that file (PHEE-486).
+     */
+    public void recordClosedLoopOutcomesFile(Long workflowInstanceKey, String value, Long timestamp) {
+        ClosedLoopOutcomes outcomes = outcomesFromFile(value, timestamp);
+        if (outcomes.statuses().isEmpty()) {
+            logger.warn("Batch workflow {}: no outcomes read from the paying bank's file {}; not recorded", workflowInstanceKey, value);
+            return;
+        }
+        if (!updateTransferTableForBatch(null, workflowInstanceKey, null, outcomes)) {
+            logger.warn("Batch workflow {}: the paying bank's outcomes arrived, but the batch file couldn't be read; not recorded",
+                    workflowInstanceKey);
+        }
+    }
+
+    /** The outcomes in the named file in the bucket; none when it can't be downloaded or read (logged). */
+    private ClosedLoopOutcomes outcomesFromFile(String value, Long timestamp) {
+        if (value == null || strip(value).isBlank()) {
+            return ClosedLoopOutcomes.NONE;
+        }
+        String name = strip(value);
+        String localPath = fileTransferService.downloadFile(name, applicationProperties.bucketName());
+        if (localPath == null) {
+            return ClosedLoopOutcomes.NONE;
+        }
+        try {
+            return parseOutcomes(java.nio.file.Files.readString(java.nio.file.Path.of(localPath)), timestamp);
+        } catch (java.io.IOException e) {
+            logger.error("Could not read the paying bank's outcomes file {}: {}", name, e.toString());
+            return ClosedLoopOutcomes.NONE;
+        } finally {
+            new java.io.File(localPath).delete();
+        }
+    }
+
+    /** The outcomes file's content, {@code {"statuses", "errors", "parties"}}; none for anything else (logged). */
+    static ClosedLoopOutcomes parseOutcomes(String json, Long timestamp) {
+        try {
+            JsonNode node = json == null ? null : JSON.readTree(json);
+            if (node == null || !node.isObject()) {
+                LOG.error("The paying bank's outcomes file isn't a JSON object, not recorded");
+                return ClosedLoopOutcomes.NONE;
+            }
+            return new ClosedLoopOutcomes(stringMap(String.valueOf(node.get("statuses"))), stringMap(String.valueOf(node.get("errors"))),
+                    partiesMap(String.valueOf(node.get("parties"))), timestamp);
+        } catch (com.fasterxml.jackson.core.JsonProcessingException e) {
+            LOG.error("The paying bank's outcomes file isn't JSON, not recorded: {}", e.getMessage());
+            return ClosedLoopOutcomes.NONE;
         }
     }
 

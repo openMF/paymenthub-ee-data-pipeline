@@ -283,6 +283,11 @@ public class RecordParser {
             inflightBatchManager.recordClosedLoopOutcomes(workflowInstanceKey, variableName, value, timestamp);
         }
 
+        if (variableName.equals(InflightBatchManager.OUTCOMES_FILE)) {
+            // the same outcomes, in a file in the bucket: as variables, a large hand-off's didn't fit (PHEE-486)
+            inflightBatchManager.recordClosedLoopOutcomesFile(workflowInstanceKey, value, timestamp);
+        }
+
         if (variableName.equals("failedTransactionFile")) {
             // insert the transaction into transfer table
             logger.debug("Name {} and value: {}", variableName, value);
